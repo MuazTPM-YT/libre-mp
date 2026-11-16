@@ -141,14 +141,30 @@ Found while checking why the lab projector EBC0E9E5 fails. Ghidra 12.2 headless,
    These two files were decompiled with REA 6.8.0 + Ghidra 12.1.4. Hopper 5.19 gave the same result for
    `CEconProjectionServer::Setup` (port `0xe24`).
 
-7. **iProjection 4.10 always uses NSC10** — Observed. `EMP_MPPCore.dll` `CMgrNetwork::Initialize`
-   (`0x180025fc0`) logs `nApplicationKind:3` and passes 3 at init-struct offset 4 to the engine
-   (`m_cMgrEngine.Initialize`, `CEngine` vtable `+0x10`). The engine copies it to PJCON init (`FUN_18026a9f0`), which
-   creates `CProjectorManagerNSC10`. `CMgrNetwork::RunConnect` (`0x1800236c0`) sets connect-info offset `0x8c` to −1,
-   and PJCON `FUN_18026a530` treats −1 as "keep the current type". **So the NSC path (UDP request, projector
-   call-back) is never used by this app.** It belongs to other application kinds.
-   The NSC10 client always sends the connect command over its own TCP link (`FUN_180238890`, `SendTCP()`), the same
-   way LibreMP does. The PC's TCP 3620 listener still exists in NSC10 (`CEconProjectionServerNSC10::Run`).
+7. **iProjection 4.10 always uses NSC10** — Observed, checked instruction by instruction (objdump), not only in
+   decompiled code. The chain:
+   - `EMP_MPPCore.dll` (SHA-256 `4b72721a…f8d3`) `CMgrNetwork::Initialize` (`0x180025fc0`): writes size `0x24f8` at
+     `[rbp-0x30]` (`0x1800260f4`) and **3** at `[rbp-0x2c]`, struct offset 4 (`0x18002619b`, logged as
+     `nApplicationKind:3`). No branch skips it; the only other exit is a `GetModuleFileNameW` failure, which returns
+     without starting the engine. At `0x180026537` it passes `&[rbp-0x30]` to `[[rdi+0x7b8]]+0x10`.
+   - `[rdi+0x7b8]` is the second word of the holder at `+0x7b0` (`0x1800219d0` line `pCVar3 = param_1 + 0x7b0`),
+     filled by `FUN_180020fe0`: `LoadLibraryW("EMP_ENGN.dll")` + `GetInstanceEP` → `CEngine` (`0x180265828`).
+   - `CEngine` vtable `0x180221068` (found from RTTI bytes) slot `0x10` = `0x180003950`
+     (`CNetworkManager::Initialize`). It copies the caller's offset 4 into a new init struct (`0x180003cc2`:
+     `mov eax,[rbx+4]`) and calls the PJCON instance at `[rdi+0x18]` slot `0x10` (`0x180003db9`).
+   - PJCON's `GetInstanceEP` returns `0x1803f6920`. Its constructor (`0x1800019a0`) stores vtable `0x180394148` there
+     (the `CProjectionControllerWin` interface at object offset `0xe8`). Slot `0x10` = `FUN_1802b65c0`, which ends by
+     calling `FUN_18026a9f0` with the same struct (`0x1802b67de`). That stores offset 4 at `+0x21c0` and calls the
+     manager factory with it (`0x18026aa82`: `mov edx,[rbp+4]`; call `0x180271f70`). Type 3 →
+     `CProjectorManagerNSC10`; type 0 → `CProjectorManagerNSC`; anything else → none.
+   - At connect time `CMgrNetwork::RunConnect` (`0x1800236c0`) stores −1 at connect-info offset `0x8c`
+     (`0x180023eb1`). `CEngine` slot `0xf0` (`0x180004700`) reads it (`0x18000474d`) and calls PJCON slot `0x130`
+     = `FUN_18026a530`, which returns at once when the value is −1 (`0x18026a530`: `cmp edx,-1; je`).
+   - The other engine entry, `iProUtils_StartConnect` (`0x180006b20`), also uses 3.
+
+   **So the NSC path (UDP request, projector call-back) is never used by iProjection 4.10.** The NSC10 client
+   always sends the connect command over its own TCP link (`FUN_180238890`, `SendTCP()`), the same way LibreMP does.
+   The PC's TCP 3620 listener still exists in NSC10 (`CEconProjectionServerNSC10::Run`).
 8. **Search** — Observed. `EMP_NMANG.dll` `CEconSearchManager::SearchEx` (`FUN_1800207d0`) can search by UDP broadcast,
    UDP unicast and TCP unicast. The RESEARCHLAB capture shows only TCP to `192.168.88.1:3620`, no UDP on 3620.
 
