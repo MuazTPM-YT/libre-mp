@@ -86,6 +86,16 @@ fn registration_response_yields_capabilities() {
     assert!(!c.two_way_keepalive(), "8-byte flag record has no keep-alive byte");
     assert_eq!(c.encryption(), (true, true, false));
     assert!(c.display_keyword());
+    // RESEARCHLAB takes every tcp link from the pc (new iProjection path)
+    assert!(c.unidirectional_tcp());
+    let named = c.named_flags();
+    assert!(named.contains(&("UniDirectionalTCPConnect", true)) && named.contains(&("RectWithoutHeader", false)));
+    // raw records, as the log writes them: frame, encodings, flags all present
+    let mut buf = libremp_core::protocol::EempBuf::default();
+    buf.push(&unhex(WIN_REGISTRATION_RESP));
+    let caps = buf.take().into_iter().find(|m| m.0 == 0x0015).unwrap().1;
+    let types: Vec<u8> = libremp_core::protocol::ProjectorCaps::records(&caps).iter().map(|r| r.0).collect();
+    assert!([3, 5, 8].iter().all(|t| types.contains(t)), "{types:?}");
 }
 
 // short or junk 0x0015 payloads give empty caps, never panic

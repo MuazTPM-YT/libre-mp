@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use libremp_core::session::{self, CastOptions, FailKind};
-use libremp_core::wifi;
+use libremp_core::{logln, wifi};
 
 // read flags, maybe pick wi-fi, cast till ctrl+c
 fn main() {
-    eprintln!("=== Epson EasyMP Rust Streamer ===\n");
+    libremp_core::log::init("cli", env!("CARGO_PKG_VERSION"));
+    logln!("=== Epson EasyMP Rust Streamer ===\n");
 
     let args: Vec<String> = std::env::args().collect();
     let has_flag = |f: &str| args.iter().any(|a| a == f);
@@ -17,7 +18,7 @@ fn main() {
 
     let (prev_wifi, ssid, password) = if has_flag("--skip-wifi") {
         let ssid = get_arg("--ssid").unwrap_or_default();
-        eprintln!("[*] CLI mode: skip-wifi, ssid={ssid}");
+        logln!("[*] CLI mode: skip-wifi, ssid={ssid}");
         (None, ssid, get_arg("--password").unwrap_or_default())
     } else {
         pick_wifi()
@@ -30,6 +31,7 @@ fn main() {
         keyword: get_arg("--keyword"),
         give_up_after: get_arg("--give-up-after").and_then(|v| v.parse().ok()),
         full_frames_only: has_flag("--full-frames"),
+        catch_callback: true,
     };
 
     // ctrl+c / sigterm drop flag, so we say goodbye to projector
@@ -39,11 +41,11 @@ fn main() {
 
     let result = session::run(&opts, &running, &mut |_| {});
     if let Some(id) = prev_wifi {
-        eprintln!("[*] Restoring Wi-Fi...");
+        logln!("[*] Restoring Wi-Fi...");
         wifi::restore(&id);
     }
     if let Err(e) = result {
-        eprintln!("[-] {e}");
+        logln!("[-] {e}");
         std::process::exit(if e.kind == FailKind::Capture { 3 } else { 2 });
     }
 }
@@ -52,39 +54,39 @@ fn main() {
 fn pick_wifi() -> (Option<String>, String, String) {
     let prev = wifi::current_id();
     if let Some(p) = &prev {
-        eprintln!("[*] Currently connected to: {p}");
+        logln!("[*] Currently connected to: {p}");
     }
-    eprintln!("Scanning for Wi-Fi networks... Please wait.\n");
+    logln!("Scanning for Wi-Fi networks... Please wait.\n");
     let networks = wifi::scan().unwrap_or_else(|e| {
-        eprintln!("[-] {e}");
+        logln!("[-] {e}");
         Vec::new()
     });
     if networks.is_empty() {
-        eprintln!("[-] No Wi-Fi networks found. Skipping Wi-Fi setup.");
+        logln!("[-] No Wi-Fi networks found. Skipping Wi-Fi setup.");
         return (None, String::new(), String::new());
     }
 
-    eprintln!("Available Wi-Fi Networks:");
+    logln!("Available Wi-Fi Networks:");
     for (i, n) in networks.iter().enumerate() {
         let star = if n.is_projector { " ★" } else { "" };
-        eprintln!("[{}] {} (Signal: {}%, Security: {}){star}", i + 1, n.ssid, n.signal, n.security);
+        logln!("[{}] {} (Signal: {}%, Security: {}){star}", i + 1, n.ssid, n.signal, n.security);
     }
     let choice: usize = ask("\nSelect a network to connect to (or 0 to skip): ").parse().unwrap_or(0);
     let Some(net) = choice.checked_sub(1).and_then(|i| networks.get(i)) else {
-        eprintln!("[*] Skipping Wi-Fi setup.");
+        logln!("[*] Skipping Wi-Fi setup.");
         return (None, String::new(), String::new());
     };
 
-    eprintln!("\n[*] Selected network: '{}'", net.ssid);
+    logln!("\n[*] Selected network: '{}'", net.ssid);
     let password = ask("    Wi-Fi Password (WPA2): ");
     if password.is_empty() && net.security != "Open" {
-        eprintln!("[-] No password entered.");
+        logln!("[-] No password entered.");
         std::process::exit(1);
     }
     match wifi::connect(&net.ssid, Some(&password)) {
-        Ok(()) => eprintln!("[+] Successfully connected to '{}'!", net.ssid),
+        Ok(()) => logln!("[+] Successfully connected to '{}'!", net.ssid),
         Err(e) => {
-            eprintln!("[-] {e}");
+            logln!("[-] {e}");
             std::process::exit(1);
         }
     }

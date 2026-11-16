@@ -271,13 +271,13 @@ impl FrameGrabber for GdiGrabber {
 // best grabber for this env in proven order, xcap last. err only when user refuse share
 pub fn detect_grabber() -> Result<Box<dyn FrameGrabber>, String> {
     let backend = detect_backend();
-    eprintln!("[*] Capture: {:?} session detected", backend);
+    logln!("[*] Capture: {:?} session detected", backend);
 
     macro_rules! first_of {
         ($($ctor:expr),+ $(,)?) => {{
             $(
                 if let Some(g) = $ctor {
-                    eprintln!("[+] Capture backend: {}", g.name());
+                    logln!("[+] Capture backend: {}", g.name());
                     return Ok(Box::new(g));
                 }
             )+
@@ -302,13 +302,13 @@ pub fn detect_grabber() -> Result<Box<dyn FrameGrabber>, String> {
                 #[cfg(target_os = "linux")]
                 match PipeWireGrabber::try_new() {
                     Ok(g) => {
-                        eprintln!("[+] Capture backend: {}", g.name());
+                        logln!("[+] Capture backend: {}", g.name());
                         return Ok(Box::new(g));
                     }
                     Err(crate::screencast::PortalError::Cancelled) => {
                         return Err("Screen sharing was refused. Allow it when your desktop asks, then cast again.".to_string());
                     }
-                    Err(e) => eprintln!("[*] Screen sharing unavailable: {e}"),
+                    Err(e) => logln!("[*] Screen sharing unavailable: {e}"),
                 }
                 // no xwayland scrap: it only sees x11 windows, so wayland screen comes out black.
                 // screenshot per frame instead (wlroots screencopy; kde/gnome may ask every frame)

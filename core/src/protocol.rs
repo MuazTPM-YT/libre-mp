@@ -17,7 +17,7 @@ use crate::hex;
 
 // epson simple ap address, tried last
 const DEFAULT_PROJECTOR_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 88, 1);
-const PORT_CONTROL: u16 = 3620;
+pub const PORT_CONTROL: u16 = 3620;
 const PORT_VIDEO: u16 = 3621;
 // bounded connect: wrong address fail in seconds, not os ~2 min
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -98,19 +98,73 @@ fn projector_candidates(override_ip: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
     all
 }
 
-// tcp connect: no nagle, keepalive, bounded
+// tcp connect: no nagle, keepalive, bounded. every try logged with time + os error
 fn open(ip: Ipv4Addr, port: u16) -> io::Result<TcpStream> {
-    let s = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), CONNECT_TIMEOUT)?;
-    s.set_nodelay(true)?;
-    enable_tcp_keepalive(&s);
-    Ok(s)
+    let t = Instant::now();
+    let r = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), CONNECT_TIMEOUT).and_then(|s| {
+        s.set_nodelay(true)?;
+        enable_tcp_keepalive(&s);
+        Ok(s)
+    });
+    match &r {
+        Ok(s) => logln!("[net] tcp {ip}:{port} connected in {} ms, local {:?}", t.elapsed().as_millis(), s.local_addr().ok()),
+        Err(e) => logln!(
+            "[net] tcp {ip}:{port} failed after {} ms: {e} (kind {:?}, os error {:?})",
+            t.elapsed().as_millis(),
+            e.kind(),
+            e.raw_os_error()
+        ),
+    }
+    r
+}
+
+// short name for an eemp command in logs
+fn cmd_name(cmd: u32) -> &'static str {
+    match cmd {
+        CMD_REGISTER => "search request",
+        CMD_REGISTER_INFO => "projector info",
+        CMD_REGISTER_MAC => "capabilities",
+        CMD_STREAM_GO => "stream go",
+        CMD_KEEPALIVE => "keep-alive",
+        0x0101 => "login",
+        CMD_AUTH_OK => "login reply",
+        CMD_DISCONNECT => "goodbye",
+        CMD_DISCONNECT_OK => "goodbye reply",
+        0x0108 => "status reply",
+        0x0109 => "status answer",
+        CMD_STATUS_QUERY => "status query",
+        CMD_READY => "ready to stream",
+        0x0111 => "video reset",
+        _ => "unknown",
+    }
+}
+
+// write all of one control message, log it in full
+fn send(s: &mut TcpStream, what: &str, bytes: &[u8]) -> io::Result<()> {
+    logln!("[eemp] -> {what}, {} bytes: {}", bytes.len(), crate::log::hex(bytes));
+    s.write_all(bytes)
+        .inspect_err(|e| logln!("[eemp] -> {what} not sent: {e} (kind {:?}, os error {:?})", e.kind(), e.raw_os_error()))
+}
+
+// log one read result: bytes, timeout, close or error
+fn log_read(r: &io::Result<usize>, buf: &[u8], waited: Duration) {
+    match r {
+        Ok(0) => logln!("[eemp] <- connection closed by projector"),
+        Ok(n) => logln!("[eemp] <- {n} bytes: {}", crate::log::hex(&buf[..*n])),
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            logln!("[eemp] <- nothing within {} ms", waited.as_millis())
+        }
+        Err(e) => logln!("[eemp] <- read error: {e} (kind {:?}, os error {:?})", e.kind(), e.raw_os_error()),
+    }
 }
 
 // one recv, whatever is there (max 4096)
 fn recv_one(stream: &mut TcpStream, timeout: Duration) -> Vec<u8> {
     stream.set_read_timeout(Some(timeout)).ok();
     let mut buf = vec![0u8; 4096];
-    match stream.read(&mut buf) {
+    let r = stream.read(&mut buf);
+    log_read(&r, &buf, timeout);
+    match r {
         Ok(n) => buf[..n].to_vec(),
         Err(_) => Vec::new(),
     }
@@ -148,12 +202,14 @@ impl EempBuf {
             let cmd = u32::from_le_bytes(self.buf[off + 12..off + 16].try_into().unwrap());
             let len = u32::from_le_bytes(self.buf[off + 16..off + 20].try_into().unwrap()) as usize;
             if len > MAX_EEMP_PAYLOAD {
+                logln!("[eemp] junk length {len} for cmd 0x{cmd:04x}, looking for next message");
                 off += 1; // bogus length: resync on next magic
                 continue;
             }
             if off + 20 + len > self.buf.len() {
                 break;
             }
+            logln!("[eemp] <- 0x{cmd:04x} {}, payload {len} bytes", cmd_name(cmd));
             out.push((cmd, self.buf[off + 20..off + 20 + len].to_vec()));
             off += 20 + len;
         }
@@ -173,7 +229,9 @@ fn eemp_messages(data: &[u8]) -> Vec<(u32, Vec<u8>)> {
 fn fill(stream: &mut TcpStream, ctl: &mut EempBuf, timeout: Duration) -> bool {
     stream.set_read_timeout(Some(timeout)).ok();
     let mut chunk = [0u8; 4096];
-    match stream.read(&mut chunk) {
+    let r = stream.read(&mut chunk);
+    log_read(&r, &chunk, timeout);
+    match r {
         Ok(n) if n > 0 => {
             ctl.push(&chunk[..n]);
             true
@@ -187,7 +245,7 @@ fn answer_queries(s_auth: &mut TcpStream, my_ip: Ipv4Addr, msgs: Vec<(u32, Vec<u
     let mut cmds = Vec::with_capacity(msgs.len());
     for (cmd, _) in msgs {
         if cmd == CMD_STATUS_QUERY {
-            s_auth.write_all(&response_0x0108(my_ip))?;
+            send(s_auth, "0x0108 status reply", &response_0x0108(my_ip))?;
         }
         cmds.push(cmd);
     }
@@ -253,18 +311,10 @@ impl ProjectorCaps {
     // 0x0015 payload: 26-byte head, u16 be length, 2 bytes, then u8 type + u8 len records
     pub fn parse(p: &[u8]) -> Self {
         let mut caps = Self::default();
-        let Some(len) = p.get(26..28).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize) else { return caps };
-        let mut rec = p.get(30..p.len().min(30 + len)).unwrap_or_default();
-        // ponytail: stop at type 0; tail after record 10 not understood yet
-        while let [kind, n, rest @ ..] = rec {
-            let n = *n as usize;
-            if *kind == 0 || n > rest.len() {
-                break;
-            }
-            let (data, next) = rest.split_at(n);
+        for (kind, data) in Self::records(p) {
             let le = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]);
             match kind {
-                3 if n >= 4 => caps.frame = Some((le(0), le(2))),
+                3 if data.len() >= 4 => caps.frame = Some((le(0), le(2))),
                 // 22-byte entries: enc, sub, align, unit, min, max (u16 le pairs), throughput
                 5 => {
                     caps.max_tile = data.as_chunks::<22>().0.iter().find(|e| e[..2] == [0x07, 0x0b]).map(|e| {
@@ -274,9 +324,55 @@ impl ProjectorCaps {
                 8 => caps.flags = data.to_vec(),
                 _ => {}
             }
-            rec = next;
         }
         caps
+    }
+
+    // raw (type, data) records of a 0x0015 payload: 26-byte head, u16 be length, 2 bytes, then u8 type + u8 len
+    pub fn records(p: &[u8]) -> Vec<(u8, &[u8])> {
+        let mut out = Vec::new();
+        let Some(len) = p.get(26..28).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize) else { return out };
+        let mut rec = p.get(30..p.len().min(30 + len)).unwrap_or_default();
+        // ponytail: stop at type 0; tail after record 10 not understood yet
+        while let [kind, n, rest @ ..] = rec {
+            let n = *n as usize;
+            if *kind == 0 || n > rest.len() {
+                break;
+            }
+            let (data, next) = rest.split_at(n);
+            out.push((*kind, data));
+            rec = next;
+        }
+        out
+    }
+
+    // every known function flag, for logs (bit layout from iProjection 4.10 logger)
+    pub fn named_flags(&self) -> Vec<(&'static str, bool)> {
+        [
+            ("InterruptConnection", 0, 0),
+            ("PauseAndResume", 0, 2),
+            ("RetryConnection", 0, 3),
+            ("RectWithoutHeader", 0, 5),
+            ("UniDirectionalTCPConnect", 0, 7),
+            ("DES", 1, 0),
+            ("AES", 1, 1),
+            ("AES-EP-CTR", 1, 2),
+            ("StretchJPEG", 2, 0),
+            ("WhiteboardSharing", 2, 3),
+            ("WebRemote", 2, 4),
+            ("DisplayKeyword", 2, 6),
+            ("ConnectionIdentifier", 2, 7),
+            ("BiDirectionalTCPKeepAlive", 8, 0),
+            ("QRConnect", 8, 6),
+        ]
+        .into_iter()
+        .map(|(name, byte, bit)| (name, self.flag(byte, bit)))
+        .collect()
+    }
+
+    // projector takes every tcp link from pc. not set = iProjection's old path: projector calls pc back on tcp 3620
+    pub fn unidirectional_tcp(&self) -> bool {
+        self.flag(0, 7)
     }
 
     // one flag bit; missing byte = no
@@ -454,7 +550,8 @@ impl EpsonClient {
     ) -> io::Result<Self> {
         // ── 1. Registration: find the projector on the first address that answers
         let candidates = projector_candidates(proj_ip_override);
-        eprintln!("[*] 1. Looking for the projector on port {PORT_CONTROL}: {candidates:?}");
+        logln!("[*] 1. Looking for the projector on port {PORT_CONTROL}: {candidates:?}");
+        logln!("[net] address given: {proj_ip_override:?}, default gateways: {:?}", default_gateways());
         let mut found = None;
         for ip in &candidates {
             match open(*ip, PORT_CONTROL) {
@@ -462,7 +559,7 @@ impl EpsonClient {
                     found = Some((*ip, s));
                     break;
                 }
-                Err(e) => eprintln!("[*]    {ip}: {e}"),
+                Err(e) => logln!("[*]    {ip}: {e}"),
             }
         }
         let (proj_ip, mut s_reg) = found.ok_or_else(|| {
@@ -476,20 +573,21 @@ impl EpsonClient {
             IpAddr::V4(ip) => ip,
             IpAddr::V6(_) => return Err(io::Error::new(io::ErrorKind::Unsupported, "IPv6 is not supported")),
         };
-        eprintln!("[*] Local IP: {my_ip}, Projector: {proj_ip}");
+        logln!("[*] Local IP: {my_ip}, Projector: {proj_ip}");
 
-        s_reg.write_all(&registration_payload(my_ip))?;
+        send(&mut s_reg, "0x0002 search request", &registration_payload(my_ip))?;
         let mut reg = recv_one(&mut s_reg, Duration::from_secs(5));
         reg.extend(recv_one(&mut s_reg, Duration::from_secs(1)));
-        eprintln!("[+]    Registration reply: {} bytes", reg.len());
+        logln!("[+]    Registration reply: {} bytes", reg.len());
         let id = parse_registration_response(&reg);
+        log_registration(&reg, &id);
         drop(s_reg);
 
         let given_mac = mac_from_hex(password);
         let mac = match (id.mac, given_mac) {
             (Some(m), g) => {
                 if g.is_some_and(|g| g != m) {
-                    eprintln!("[*]    Note: password is not the projector MAC; using the MAC the projector reported.");
+                    logln!("[*]    Note: password is not the projector MAC; using the MAC the projector reported.");
                 }
                 m
             }
@@ -504,26 +602,44 @@ impl EpsonClient {
         let name = id.name.clone().unwrap_or_else(|| {
             ssid.rsplit_once('-').map_or(ssid, |(n, _)| n).as_bytes().to_vec()
         });
-        eprintln!(
+        logln!(
             "[+]    Projector: '{}' MAC {}",
             String::from_utf8_lossy(&name),
             mac.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        logln!(
+            "[*]    Wi-Fi password given: {} chars, is a 12-hex MAC: {}, same as projector MAC: {}",
+            password.len(),
+            given_mac.is_some(),
+            given_mac.is_some_and(|g| g == mac)
         );
         log_caps(&id.caps);
         std::thread::sleep(Duration::from_millis(100));
 
         // ── 2. Authentication ────────────────────────────────────────────
-        eprintln!("[*]    Authenticating...");
+        logln!("[*]    Authenticating...");
         let mut s_auth = open(proj_ip, PORT_CONTROL)?;
         let mut ctl = EempBuf::default();
-        s_auth.write_all(&auth_payload(my_ip, proj_ip, &mac, &name, keyword))?;
+        let login = auth_payload(my_ip, proj_ip, &mac, &name, keyword);
+        match keyword {
+            // log shows keyword field as zeros; real keyword never written down
+            Some(k) => {
+                let shown = auth_payload(my_ip, proj_ip, &mac, &name, None);
+                logln!("[eemp] -> 0x0101 login with keyword ({} chars, redacted), {} bytes: {}", k.len(), login.len(), crate::log::hex(&shown));
+                s_auth.write_all(&login)?;
+            }
+            None => send(&mut s_auth, "0x0101 login", &login)?,
+        }
         if !fill(&mut s_auth, &mut ctl, Duration::from_secs(5)) {
-            eprintln!("[*]    No auth reply (projector may be busy)");
+            logln!("[*]    No auth reply (projector may be busy)");
         }
         let mut msgs = ctl.take();
         // 0x0102 byte 51 (payload 30) = 0 means ok
         for (cmd, p) in &msgs {
-            eprintln!("[+]    Auth reply cmd=0x{cmd:04x}, {} bytes", p.len() + 20);
+            logln!("[+]    Auth reply cmd=0x{cmd:04x}, {} bytes", p.len() + 20);
+            if *cmd == CMD_AUTH_OK {
+                logln!("[*]    Login reply status byte (payload 30): {:?} (0 = accepted)", p.get(30));
+            }
             if *cmd == CMD_AUTH_OK && p.len() > 30 && p[30] != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -533,12 +649,12 @@ impl EpsonClient {
         }
 
         // ── 3. Post-auth handshake: answer queries till 0x0110 ──────────
-        eprintln!("[*]    Post-auth handshake...");
+        logln!("[*]    Post-auth handshake...");
         let (mut ready, mut stream_go) = (false, false);
         for _ in 0..10 {
             for cmd in answer_queries(&mut s_auth, my_ip, std::mem::take(&mut msgs))? {
                 match cmd {
-                    CMD_STATUS_QUERY => eprintln!("[+]    Sent 0x0108 response"),
+                    CMD_STATUS_QUERY => logln!("[+]    Sent 0x0108 response"),
                     CMD_READY => ready = true,
                     CMD_STREAM_GO => stream_go = true,
                     _ => {}
@@ -550,38 +666,38 @@ impl EpsonClient {
             msgs = ctl.take();
         }
         if ready {
-            eprintln!("[+]    Received 0x0110 'Ready to Stream'!");
+            logln!("[+]    Received 0x0110 'Ready to Stream'!");
         } else {
-            eprintln!("[*]    No explicit ready signal, continuing...");
+            logln!("[*]    No explicit ready signal, continuing...");
         }
 
         // ── 4. Open video channels ───────────────────────────────────────
-        eprintln!("[*] 2. Opening video channels on port {PORT_VIDEO}...");
+        logln!("[*] 2. Opening video channels on port {PORT_VIDEO}...");
         std::thread::sleep(Duration::from_millis(300));
         let mut s_video = open(proj_ip, PORT_VIDEO)?;
-        s_video.write_all(&video_init(my_ip, 0))?;
-        eprintln!("[+]    Video channel OPEN (byte28=0x00)");
+        send(&mut s_video, "video channel init", &video_init(my_ip, 0))?;
+        logln!("[+]    Video channel OPEN (byte28=0x00)");
         let mut s_aux = open(proj_ip, PORT_VIDEO)?;
-        s_aux.write_all(&video_init(my_ip, 1))?;
-        eprintln!("[+]    Aux channel OPEN (byte28=0x01)");
+        send(&mut s_aux, "aux channel init", &video_init(my_ip, 1))?;
+        logln!("[+]    Aux channel OPEN (byte28=0x01)");
 
         // ── 5. Wait for 0x0016 ───────────────────────────────────────────
-        eprintln!("[*] 3. Waiting for 0x0016 streaming signal...");
+        logln!("[*] 3. Waiting for 0x0016 streaming signal...");
         let deadline = Instant::now() + Duration::from_secs(10);
         while !stream_go {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() || !fill(&mut s_auth, &mut ctl, left) {
-                eprintln!("[*]    No 0x0016 received, continuing...");
+                logln!("[*]    No 0x0016 received, continuing...");
                 break;
             }
             for cmd in answer_queries(&mut s_auth, my_ip, ctl.take())? {
-                eprintln!("[+]    Received cmd=0x{cmd:04x}");
+                logln!("[+]    Received cmd=0x{cmd:04x}");
                 stream_go |= cmd == CMD_STREAM_GO;
             }
         }
 
         // ── 6. Warmup buffers ────────────────────────────────────────────
-        eprintln!("[*] 4. Sending warmup buffers...");
+        logln!("[*] 4. Sending warmup buffers...");
         for size in [7276u32, 2646, 1764] {
             s_aux.write_all(&aux_header(size))?;
             s_aux.write_all(&vec![0u8; size as usize])?;
@@ -589,7 +705,7 @@ impl EpsonClient {
         }
         std::thread::sleep(Duration::from_millis(500));
 
-        eprintln!("\n[+] BINGO! Ready for video stream!");
+        logln!("\n[+] BINGO! Ready for video stream!");
         let name = String::from_utf8_lossy(&name).into_owned();
         Ok(EpsonClient {
             my_ip,
@@ -607,8 +723,8 @@ impl EpsonClient {
     // goodbye (0x0104) like windows. wait for 0x0105 before close: projector answers in ~1.2 s, and closing
     // first makes kernel send reset, so projector thinks link died and keeps last picture up
     pub fn disconnect(&mut self) {
-        if let Err(e) = self.s_auth.write_all(&eemp_header(self.my_ip, CMD_DISCONNECT, 0)) {
-            eprintln!("[-] Goodbye not sent: {e}");
+        if let Err(e) = send(&mut self.s_auth, "0x0104 goodbye", &eemp_header(self.my_ip, CMD_DISCONNECT, 0)) {
+            logln!("[-] Goodbye not sent: {e}");
             return;
         }
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -620,7 +736,7 @@ impl EpsonClient {
             }
             seen.extend(self.ctl.take().into_iter().map(|(c, _)| c));
         }
-        eprintln!("[*] Goodbye reply: {:?}", seen.iter().map(|c| format!("0x{c:04x}")).collect::<Vec<_>>());
+        logln!("[*] Goodbye reply: {:?}", seen.iter().map(|c| format!("0x{c:04x}")).collect::<Vec<_>>());
     }
 
     // control upkeep, call often: answer heartbeat queries or projector resets after ~50 s, and send
@@ -631,7 +747,10 @@ impl EpsonClient {
         let read = loop {
             match self.s_auth.read(&mut chunk) {
                 Ok(0) => break Err(io::Error::new(io::ErrorKind::ConnectionAborted, "projector closed the control channel")),
-                Ok(n) => self.ctl.push(&chunk[..n]),
+                Ok(n) => {
+                    logln!("[eemp] <- {n} bytes: {}", crate::log::hex(&chunk[..n]));
+                    self.ctl.push(&chunk[..n])
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => break Err(e),
@@ -641,7 +760,7 @@ impl EpsonClient {
         read?;
         answer_queries(&mut self.s_auth, self.my_ip, self.ctl.take())?;
         if self.caps.two_way_keepalive() && self.last_keepalive.elapsed() >= KEEPALIVE_EVERY {
-            self.s_auth.write_all(&eemp_header(self.my_ip, CMD_KEEPALIVE, 0))?;
+            send(&mut self.s_auth, "0x000A keep-alive", &eemp_header(self.my_ip, CMD_KEEPALIVE, 0))?;
             self.last_keepalive = Instant::now();
         }
         Ok(())
@@ -651,7 +770,7 @@ impl EpsonClient {
 // say what projector reported, so field logs show why tiles or size differ
 fn log_caps(c: &ProjectorCaps) {
     let (des, aes, ctr) = c.encryption();
-    eprintln!(
+    logln!(
         "[+]    Capabilities: frame {:?}, max tile {:?}, two-way keep-alive {}, encryption des={des} aes={aes} aes-ctr={ctr} (LibreMP sends plain), shows keyword {}",
         c.frame,
         c.max_tile,
@@ -659,11 +778,126 @@ fn log_caps(c: &ProjectorCaps) {
         c.display_keyword(),
     );
     if c.frame.is_some_and(|f| f != (crate::STREAM_W as u16, crate::STREAM_H as u16)) {
-        eprintln!(
+        logln!(
             "[!]    Projector reports another frame size; LibreMP still sends {}x{}, the only size tested on hardware.",
             crate::STREAM_W,
             crate::STREAM_H
         );
+    }
+    logln!("[+]    Function flags {}: {:?}", crate::log::hex(&c.flags), c.named_flags());
+    if c.flags.is_empty() {
+        logln!("[!]    Projector sent no function flags (capability record 8). It may be an older model.");
+    } else if !c.unidirectional_tcp() {
+        logln!(
+            "[!]    Projector does not report UniDirectionalTCPConnect (flag byte 0 bit 7). iProjection then expects \
+             the projector to call this PC back on TCP {PORT_CONTROL} (its old 'NSC' path). LibreMP does not support \
+             that path yet; the call-back catcher logs it if it happens."
+        );
+    }
+}
+
+// whole registration reply, message by message, and every capability record, so field logs show new layouts
+fn log_registration(reg: &[u8], id: &ProjectorIdentity) {
+    logln!("[+]    Registration reply bytes: {}", crate::log::hex(reg));
+    for (cmd, p) in eemp_messages(reg) {
+        logln!("[+]    0x{cmd:04x} {} payload {} bytes: {}", cmd_name(cmd), p.len(), crate::log::hex(&p));
+        if cmd == CMD_REGISTER_INFO {
+            logln!("[+]    projector info bytes 36..48: {}", p.get(36..48).map(crate::log::hex).unwrap_or_default());
+        }
+        if cmd == CMD_REGISTER_MAC {
+            for (kind, data) in ProjectorCaps::records(&p) {
+                logln!("[+]      capability record type {kind}, {} bytes: {}", data.len(), crate::log::hex(data));
+            }
+        }
+    }
+    logln!(
+        "[+]    Parsed: name {:?}, mac {:?}",
+        id.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned()),
+        id.mac.map(|m| crate::log::hex(&m))
+    );
+}
+
+// listens on tcp + udp while casting and logs anyone who calls in. iProjection's old path has the projector
+// call the pc back on tcp 3620; this shows if a projector does that. logs only, never answers
+pub struct CallbackCatcher {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pub tcp_port: Option<u16>,
+    pub udp_port: Option<u16>,
+}
+
+impl CallbackCatcher {
+    // bind both on all addresses; a port already taken is logged and skipped. `hide` bytes show as '*' in the log
+    pub fn start(port: u16, hide: Vec<Vec<u8>>) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let tcp = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).and_then(|l| l.set_nonblocking(true).map(|_| l));
+        let udp = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).and_then(|u| u.set_nonblocking(true).map(|_| u));
+        let (tcp, udp) = (
+            tcp.inspect_err(|e| logln!("[catch] tcp port {port} not opened: {e}")).ok(),
+            udp.inspect_err(|e| logln!("[catch] udp port {port} not opened: {e}")).ok(),
+        );
+        let tcp_port = tcp.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port());
+        let udp_port = udp.as_ref().and_then(|u| u.local_addr().ok()).map(|a| a.port());
+        logln!("[catch] listening for projector call-backs: tcp {tcp_port:?}, udp {udp_port:?} (a firewall can still block them)");
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (s, log) = (stop.clone(), seen.clone());
+        let shown = move |b: &[u8]| {
+            let mut b = b.to_vec();
+            for h in hide.iter().filter(|h| !h.is_empty()) {
+                while let Some(at) = b.windows(h.len()).position(|w| w == h.as_slice()) {
+                    b[at..at + h.len()].fill(b'*');
+                }
+            }
+            crate::log::hex(&b)
+        };
+        let note = move |line: String| {
+            logln!("[catch] {line}");
+            log.lock().unwrap_or_else(|p| p.into_inner()).push(line);
+        };
+        let thread = std::thread::Builder::new()
+            .name("callback-catcher".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; 65536];
+                while !s.load(Ordering::Relaxed) {
+                    if let Some(Ok((mut c, peer))) = tcp.as_ref().map(|l| l.accept()) {
+                        // ponytail: one caller at a time, up to 3 s each; fine for a diagnostic
+                        let _ = c.set_nonblocking(false);
+                        let _ = c.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut got = Vec::new();
+                        for _ in 0..3 {
+                            match c.read(&mut buf) {
+                                Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                                _ => break,
+                            }
+                        }
+                        note(format!("tcp call from {peer}, sent {} bytes: {}", got.len(), shown(&got)));
+                    }
+                    while let Some(Ok((n, peer))) = udp.as_ref().map(|u| u.recv_from(&mut buf)) {
+                        note(format!("udp from {peer}, {n} bytes: {}", shown(&buf[..n])));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+            .ok();
+        CallbackCatcher { stop, seen, thread, tcp_port, udp_port }
+    }
+
+    // one line per call caught so far
+    pub fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+impl Drop for CallbackCatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        logln!("[catch] stopped, {} call(s) caught", self.seen().len());
     }
 }
 
@@ -808,5 +1042,29 @@ fn enable_tcp_keepalive(stream: &TcpStream) {
         let val: i32 = 1;
         setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE,
             &val as *const _ as *const i8, std::mem::size_of::<i32>() as i32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // tcp caller and udp datagram both get written down, bytes and all
+    #[test]
+    fn catcher_logs_tcp_and_udp_callers() {
+        let catcher = CallbackCatcher::start(0, vec![b"0100".to_vec()]);
+        let (tcp, udp) = (catcher.tcp_port.unwrap(), catcher.udp_port.unwrap());
+        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, tcp)).unwrap();
+        c.write_all(b"EEMP0100").unwrap();
+        drop(c);
+        std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().send_to(&[1, 2, 3], (Ipv4Addr::LOCALHOST, udp)).unwrap();
+        let start = Instant::now();
+        while catcher.seen().len() < 2 {
+            assert!(start.elapsed() < Duration::from_secs(10), "caught {:?}", catcher.seen());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let seen = catcher.seen();
+        assert!(seen.iter().any(|l| l.starts_with("tcp call from 127.0.0.1") && l.ends_with("8 bytes: 45454d502a2a2a2a")), "{seen:?}");
+        assert!(seen.iter().any(|l| l.starts_with("udp from 127.0.0.1") && l.ends_with("3 bytes: 010203")), "{seen:?}");
     }
 }

@@ -1,5 +1,7 @@
 //! libremp-core: epson protocol, capture, cast loop, wi-fi, qr, saved projectors
 
+#[macro_use]
+pub mod log;
 pub mod hex;
 pub mod wifi;
 pub mod capture;

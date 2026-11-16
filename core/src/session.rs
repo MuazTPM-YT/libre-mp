@@ -34,6 +34,8 @@ pub struct CastOptions {
     pub keyword: Option<String>,
     pub give_up_after: Option<u32>,
     pub full_frames_only: bool,
+    // listen on tcp/udp 3620 while casting and log projector call-backs (diagnostic only)
+    pub catch_callback: bool,
 }
 
 // cast progress, told to ui
@@ -92,14 +94,29 @@ pub fn run_with(
     on_event: &mut dyn FnMut(CastEvent),
 ) -> Result<(), CastError> {
     let full_only = opts.full_frames_only || std::env::var_os("LIBREMP_FULL_FRAMES").is_some_and(|v| v == "1");
+    logln!(
+        "[cast] start: ssid {:?}, password {} chars (redacted), projector ip {:?}, keyword {}, give up after {:?}, full frames {full_only}, grabber {}",
+        opts.ssid,
+        opts.password.len(),
+        opts.projector_ip,
+        if opts.keyword.is_some() { "given (redacted)" } else { "none" },
+        opts.give_up_after,
+        grabber.name()
+    );
+    let _catcher = opts.catch_callback.then(|| {
+        let hide = [opts.password.as_str(), opts.keyword.as_deref().unwrap_or_default()];
+        protocol::CallbackCatcher::start(protocol::PORT_CONTROL, hide.iter().map(|h| h.as_bytes().to_vec()).collect())
+    });
     let mut failures = 0u32;
     while running.load(Ordering::Relaxed) {
+        logln!("[cast] connect attempt {}", failures + 1);
+        crate::log::network_snapshot(&format!("connect attempt {}", failures + 1));
         on_event(CastEvent::Connecting { attempt: failures + 1 });
         let mut client =
             match protocol::EpsonClient::connect(&opts.password, &opts.ssid, opts.projector_ip, opts.keyword.as_deref()) {
                 Ok(c) => c,
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    eprintln!("[-] Connection refused: {e}");
+                    logln!("[-] Connection refused: {e}");
                     return Err(CastError {
                         kind: FailKind::Rejected,
                         message: "The projector refused the connection. If it shows a 4-digit keyword, enter it. \
@@ -108,17 +125,17 @@ pub fn run_with(
                     });
                 }
                 Err(e) => {
-                    eprintln!("[-] Connection failed: {e}");
+                    logln!("[-] Connection failed: {e} (kind {:?}, os error {:?})", e.kind(), e.raw_os_error());
                     failures += 1;
                     if opts.give_up_after.is_some_and(|n| failures >= n) {
-                        eprintln!("[-] Giving up after {failures} failed attempts.");
+                        logln!("[-] Giving up after {failures} failed attempts.");
                         return Err(CastError {
                             kind: FailKind::Unreachable,
                             message: "The projector did not answer. Check that it is on and on this network, then try again."
                                 .into(),
                         });
                     }
-                    eprintln!("[*] Retrying in 3s...");
+                    logln!("[*] Retrying in 3s...");
                     nap(Duration::from_secs(3), running);
                     continue;
                 }
@@ -127,11 +144,11 @@ pub fn run_with(
         on_event(CastEvent::Casting { projector: client.name.clone() });
         let reason = stream(&mut client, grabber, running, full_only);
         if !running.load(Ordering::Relaxed) {
-            eprintln!("\n[*] Stop requested, disconnecting...");
+            logln!("\n[*] Stop requested, disconnecting...");
             client.disconnect();
             break;
         }
-        eprintln!("[-] Stream ended: {reason}");
+        logln!("[-] Stream ended: {reason}");
         on_event(CastEvent::Reconnecting { reason });
         nap(Duration::from_secs(2), running);
     }
@@ -184,90 +201,102 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
     let mut last_full = Instant::now();
     let mut prev: Option<Vec<u8>> = None;
     let mut sent = 0u64;
+    let mut bytes = 0u64;
+    let started = Instant::now();
 
-    while running.load(Ordering::Relaxed) {
-        let t0 = Instant::now();
+    let reason = 'cast: {
+        while running.load(Ordering::Relaxed) {
+            let t0 = Instant::now();
 
-        // upkeep first, so session lives even while capture waits
-        if let Err(e) = client.service_control() {
-            return format!("Control channel: {e}");
-        }
-        if last_heartbeat.elapsed() > Duration::from_secs(30) {
-            let _ = client.s_auth.write_all(&protocol::response_0x0108(my_ip));
-            last_heartbeat = Instant::now();
-        }
-        if last_audio.elapsed() > Duration::from_secs(1) {
-            last_audio = Instant::now() - AUDIO_SLICE;
-        }
-        while last_audio.elapsed() >= AUDIO_SLICE {
-            if let Err(e) = protocol::send_keepalive(&mut client.s_aux) {
-                return format!("Keepalive: {e}");
+            // upkeep first, so session lives even while capture waits
+            if let Err(e) = client.service_control() {
+                break 'cast format!("Control channel: {e}");
             }
-            last_audio += AUDIO_SLICE;
-        }
-
-        let Some(screen) = grabber.grab() else {
-            std::thread::sleep(Duration::from_millis(20));
-            continue;
-        };
-        let t_capture = t0.elapsed();
-
-        let plan = match &prev {
-            Some(p) if !full_only && last_full.elapsed() < FULL_REFRESH => match dirty_rects(p, &screen, tile) {
-                Some(r) if r.is_empty() => Plan::Skip,
-                Some(r) => Plan::Partial(r),
-                None => Plan::Full,
-            },
-            _ => Plan::Full,
-        };
-
-        let parts = match &plan {
-            Plan::Skip => None,
-            Plan::Full => {
-                last_full = Instant::now();
-                Some((whole.as_slice(), true))
+            if last_heartbeat.elapsed() > Duration::from_secs(30) {
+                logln!("[eemp] -> 0x0108 status reply (30 s heartbeat)");
+                let _ = client.s_auth.write_all(&protocol::response_0x0108(my_ip));
+                last_heartbeat = Instant::now();
             }
-            Plan::Partial(rects) => Some((rects.as_slice(), false)),
-        };
-        let frame = parts.map(|(rects, with_meta)| {
-            let jpegs = encode_all(&screen, rects);
-            let tiles: Vec<VideoTile> =
-                rects.iter().zip(&jpegs).map(|(r, jpeg)| VideoTile { jpeg, x: r.x, y: r.y, w: r.w, h: r.h }).collect();
-            protocol::build_video_frame(my_ip, &tiles, with_meta)
-        });
-        let t_encode = t0.elapsed();
-
-        if let Some(frame) = &frame {
-            if let Err(e) = protocol::send_frame(&mut client.s_video, frame) {
-                return format!("{e}");
+            if last_audio.elapsed() > Duration::from_secs(1) {
+                last_audio = Instant::now() - AUDIO_SLICE;
             }
-            sent += 1;
-            if sent <= 5 || sent.is_multiple_of(100) {
-                let total_ms = t0.elapsed().as_millis().max(1);
-                eprintln!(
-                    "  Frame {sent}: {} cap={}ms enc={}ms send={}ms ({}KB)",
-                    match &plan { Plan::Partial(r) => format!("{} part(s)", r.len()), _ => "full".into() },
-                    t_capture.as_millis(),
-                    (t_encode - t_capture).as_millis(),
-                    total_ms.saturating_sub(t_encode.as_millis()),
-                    frame.len() / 1024,
-                );
-                // all black almost always = os blocked capture (bars are black anyway, so check all)
-                if screen.iter().all(|&b| b == 0) {
-                    eprintln!("\n[!] WARNING: the captured frame is entirely black.");
-                    eprintln!("    -> On Wayland, approve the screen-share prompt when it appears.");
-                    eprintln!("    -> On macOS, allow Screen Recording in System Settings > Privacy.\n");
+            while last_audio.elapsed() >= AUDIO_SLICE {
+                if let Err(e) = protocol::send_keepalive(&mut client.s_aux) {
+                    break 'cast format!("Keepalive: {e}");
+                }
+                last_audio += AUDIO_SLICE;
+            }
+
+            let Some(screen) = grabber.grab() else {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            let t_capture = t0.elapsed();
+
+            let plan = match &prev {
+                Some(p) if !full_only && last_full.elapsed() < FULL_REFRESH => match dirty_rects(p, &screen, tile) {
+                    Some(r) if r.is_empty() => Plan::Skip,
+                    Some(r) => Plan::Partial(r),
+                    None => Plan::Full,
+                },
+                _ => Plan::Full,
+            };
+
+            let parts = match &plan {
+                Plan::Skip => None,
+                Plan::Full => {
+                    last_full = Instant::now();
+                    Some((whole.as_slice(), true))
+                }
+                Plan::Partial(rects) => Some((rects.as_slice(), false)),
+            };
+            let frame = parts.map(|(rects, with_meta)| {
+                let jpegs = encode_all(&screen, rects);
+                let tiles: Vec<VideoTile> =
+                    rects.iter().zip(&jpegs).map(|(r, jpeg)| VideoTile { jpeg, x: r.x, y: r.y, w: r.w, h: r.h }).collect();
+                protocol::build_video_frame(my_ip, &tiles, with_meta)
+            });
+            let t_encode = t0.elapsed();
+
+            if let Some(frame) = &frame {
+                if let Err(e) = protocol::send_frame(&mut client.s_video, frame) {
+                    break 'cast format!("{e}");
+                }
+                sent += 1;
+                bytes += frame.len() as u64;
+                if sent <= 5 || sent.is_multiple_of(100) {
+                    let total_ms = t0.elapsed().as_millis().max(1);
+                    logln!(
+                        "  Frame {sent}: {} cap={}ms enc={}ms send={}ms ({}KB)",
+                        match &plan { Plan::Partial(r) => format!("{} part(s)", r.len()), _ => "full".into() },
+                        t_capture.as_millis(),
+                        (t_encode - t_capture).as_millis(),
+                        total_ms.saturating_sub(t_encode.as_millis()),
+                        frame.len() / 1024,
+                    );
+                    // all black almost always = os blocked capture (bars are black anyway, so check all)
+                    if screen.iter().all(|&b| b == 0) {
+                        logln!("\n[!] WARNING: the captured frame is entirely black.");
+                        logln!("    -> On Wayland, approve the screen-share prompt when it appears.");
+                        logln!("    -> On macOS, allow Screen Recording in System Settings > Privacy.\n");
+                    }
                 }
             }
-        }
-        prev = Some(screen);
+            prev = Some(screen);
 
-        let elapsed = t0.elapsed();
-        if elapsed < frame_budget {
-            std::thread::sleep(frame_budget - elapsed);
+            let elapsed = t0.elapsed();
+            if elapsed < frame_budget {
+                std::thread::sleep(frame_budget - elapsed);
+            }
         }
-    }
-    "Stopped".to_string()
+        "Stopped".to_string()
+    };
+    logln!(
+        "[cast] stream ended after {:.1} s: {sent} frames, {} KB sent, reason: {reason}",
+        started.elapsed().as_secs_f32(),
+        bytes / 1024
+    );
+    reason
 }
 
 // changed areas between two rgb frames, cut to tile size. empty = no change, none = send whole frame

@@ -73,6 +73,16 @@ pub fn parse_deobfuscated(d: &[u8]) -> Option<EpsonQr> {
         return None;
     }
 
+    // whole record in log, wi-fi password text masked as '*'
+    let mut shown = d.to_vec();
+    for pw in fields.iter().filter(|f| is_mac_hex(f)).map(|f| f.as_bytes()) {
+        if let Some(at) = shown.windows(pw.len()).position(|w| w == pw) {
+            shown[at..at + pw.len()].fill(b'*');
+        }
+    }
+    let named: Vec<&str> = fields.iter().map(|f| if is_mac_hex(f) { "<password redacted>" } else { f.as_str() }).collect();
+    logln!("[qr] epson record, {} bytes, xor removed: {}; ip {ip}, fields {named:?}", d.len(), crate::log::hex(&shown));
+
     Some(EpsonQr { ip, fields })
 }
 

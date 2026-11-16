@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use libremp_core::config::{self, SavedProjector, SavedProjectors};
 use libremp_core::session::{self, CastError, CastEvent, CastOptions, FailKind};
+use libremp_core::logln;
 use libremp_core::wifi::{self, WifiNetwork};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -54,7 +55,19 @@ pub struct ProjectorInfo {
 // wi-fi networks around us
 #[tauri::command]
 async fn scan_wifi_networks() -> Result<Vec<WifiNetwork>, String> {
-    blocking(wifi::scan).await?
+    let r = blocking(wifi::scan).await?;
+    match &r {
+        Ok(nets) => logln!(
+            "[ui] wi-fi scan: {} networks: {}",
+            nets.len(),
+            nets.iter()
+                .map(|n| format!("{:?} {} {}% {}{}", n.ssid, n.bssid, n.signal, n.security, if n.is_projector { " [projector]" } else { "" }))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        ),
+        Err(e) => logln!("[ui] wi-fi scan failed: {e}"),
+    }
+    r
 }
 
 // what epson qr hold
@@ -88,10 +101,21 @@ async fn decode_projector_qr(request: tauri::ipc::Request<'_>) -> Result<QrProje
         return Err("This photo is too big. Use a photo smaller than 40 MB.".into());
     }
     let image_bytes = bytes.clone();
-    blocking(move || libremp_core::qr::parse_from_image_bytes(&image_bytes))
+    logln!("[ui] qr photo: {} bytes", image_bytes.len());
+    let r = blocking(move || libremp_core::qr::parse_from_image_bytes(&image_bytes))
         .await?
         .map(QrProjector::from)
-        .ok_or_else(|| "No projector QR code found. Use a sharp photo where the QR fills most of the picture.".into())
+        .ok_or_else(|| "No projector QR code found. Use a sharp photo where the QR fills most of the picture.".to_string());
+    log_qr("photo", &r);
+    r
+}
+
+// qr result in log, password never written
+fn log_qr(source: &str, r: &Result<QrProjector, String>) {
+    match r {
+        Ok(q) => logln!("[ui] qr from {source}: ssid {:?}, ip {}, password {} chars (redacted)", q.ssid, q.ip, q.password.len()),
+        Err(e) => logln!("[ui] qr from {source}: {e}"),
+    }
 }
 
 // open camera if needed, grab one rgb frame
@@ -146,6 +170,7 @@ fn camera_worker(rx: mpsc::Receiver<CamCmd>) {
                         "No projector QR code found. Retake the photo with the QR filling more of the frame.".to_string()
                     }),
                 };
+                log_qr("camera", &r);
                 let _ = reply.send(r);
             }
             CamCmd::Stop => break,
@@ -220,6 +245,7 @@ async fn save_projector(name: String, ssid: String, password: String, ip: String
         let mut store = SavedProjectors::load();
         let p = SavedProjector { name, ssid, last_ip: ip, psk: String::new() };
         let key = p.key().to_string();
+        logln!("[ui] save projector {:?} ({:?}, {:?}), password kept: {}", p.name, p.ssid, p.last_ip, !password.is_empty());
         store.upsert(p);
         store.save().map_err(|e| format!("Could not save the projector: {e}"))?;
         if password.is_empty() { Ok(()) } else { config::store_password(&key, &password) }
@@ -232,6 +258,7 @@ async fn save_projector(name: String, ssid: String, password: String, ip: String
 async fn forget_projector(key: String) -> Result<(), String> {
     blocking(move || {
         let mut store = SavedProjectors::load();
+        logln!("[ui] forget projector {key:?}");
         store.remove(&key);
         config::forget_password(&key);
         store.save().map_err(|e| format!("Could not update saved projectors: {e}"))
@@ -244,6 +271,7 @@ async fn forget_projector(key: String) -> Result<(), String> {
 async fn discover_projectors() -> Result<Vec<ProjectorInfo>, String> {
     use tokio::net::UdpSocket;
 
+    logln!("[ui] lan discovery start");
     let socket = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| e.to_string())?;
     socket.set_broadcast(true).map_err(|e| e.to_string())?;
 
@@ -267,11 +295,13 @@ async fn discover_projectors() -> Result<Vec<ProjectorInfo>, String> {
     while start.elapsed() < Duration::from_secs(2) {
         if let Ok(Ok((len, addr))) = tokio::time::timeout(Duration::from_millis(300), socket.recv_from(&mut buf)).await {
             let ip = addr.ip().to_string();
+            logln!("[ui] discovery reply from {addr}, {len} bytes: {}", libremp_core::log::hex(&buf[..len]));
             if !found.iter().any(|p| p.ip == ip) {
                 found.push(ProjectorInfo { name: projector_name(&buf[..len], &ip), ip });
             }
         }
     }
+    logln!("[ui] lan discovery sent to {targets:?}, found {found:?}");
     Ok(found)
 }
 
@@ -321,7 +351,9 @@ fn longest_word(data: &[u8]) -> Option<String> {
 // join wi-fi (password or keychain). on fail, go back to old wi-fi
 #[tauri::command]
 async fn connect_to_wifi(state: State<'_, AppState>, ssid: String, password: Option<String>) -> Result<(), String> {
+    logln!("[ui] join wi-fi {ssid:?}, password typed: {}", password.as_deref().is_some_and(|p| !p.is_empty()));
     let current = blocking(wifi::current_id).await?;
+    logln!("[ui] wi-fi before join: {current:?}");
     {
         let mut prev = lock(&state.prev_wifi);
         if prev.is_none() {
@@ -333,6 +365,7 @@ async fn connect_to_wifi(state: State<'_, AppState>, ssid: String, password: Opt
         wifi::connect(&ssid, pw.as_deref())
     })
     .await?;
+    logln!("[ui] join wi-fi result: {result:?}");
     if result.is_err() {
         if let Some(id) = lock(&state.prev_wifi).take() {
             wifi::restore(&id);
@@ -367,6 +400,11 @@ async fn start_cast(
     ip: Option<String>,
     keyword: Option<String>,
 ) -> Result<(), String> {
+    logln!(
+        "[ui] start cast id {cast_id}: ssid {ssid:?}, password {} chars (redacted), ip {ip:?}, keyword {}",
+        password.len(),
+        if keyword.as_deref().is_some_and(|k| !k.trim().is_empty()) { "given (redacted)" } else { "none" }
+    );
     // live cast = refuse; one still winding down = wait for it
     let old = lock(&state.cast).take();
     if let Some(c) = old {
@@ -386,6 +424,7 @@ async fn start_cast(
         keyword: keyword.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
         give_up_after: Some(3),
         full_frames_only: false,
+        catch_callback: true,
     };
     let running = Arc::new(AtomicBool::new(true));
     let flag = running.clone();
@@ -394,6 +433,7 @@ async fn start_cast(
         .spawn(move || {
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 session::run(&opts, &flag, &mut |event| {
+                    logln!("[ui] cast event: {event:?}");
                     let _ = app.emit("cast-event", CastUpdate { id: cast_id, event });
                 })
             }));
@@ -401,6 +441,7 @@ async fn start_cast(
                 Ok(r) => r.err(),
                 Err(_) => Some(CastError { kind: FailKind::Unreachable, message: "Casting stopped because of an internal error.".into() }),
             };
+            logln!("[ui] cast end: {error:?}");
             let _ = app.emit("cast-end", CastEnd { id: cast_id, error });
         })
         .map_err(|e| format!("Could not start casting: {e}"))?;
@@ -417,7 +458,7 @@ fn stop_cast_blocking(state: &AppState, wait: Duration) {
         std::thread::sleep(Duration::from_millis(50));
     }
     if !c.thread.is_finished() {
-        eprintln!("[-] Cast still busy after {wait:?}; goodbye may come late");
+        logln!("[-] Cast still busy after {wait:?}; goodbye may come late");
         *lock(&state.cast) = Some(c);
     }
 }
@@ -425,6 +466,7 @@ fn stop_cast_blocking(state: &AppState, wait: Duration) {
 // stop cast, go back to old wi-fi
 #[tauri::command]
 async fn stop_cast(app: AppHandle) -> Result<(), String> {
+    logln!("[ui] stop cast");
     blocking(move || {
         let state = app.state::<AppState>();
         stop_cast_blocking(&state, Duration::from_secs(5));
@@ -440,7 +482,13 @@ async fn stop_cast(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn probe_projector(ip: String) -> Result<bool, String> {
     let Ok(ip) = ip.parse::<std::net::Ipv4Addr>() else { return Ok(false) };
-    blocking(move || std::net::TcpStream::connect_timeout(&(ip, 3620).into(), Duration::from_millis(800)).is_ok()).await
+    blocking(move || {
+        let t = Instant::now();
+        let r = std::net::TcpStream::connect_timeout(&(ip, 3620).into(), Duration::from_millis(800));
+        logln!("[ui] probe {ip}:3620 in {} ms: {:?}", t.elapsed().as_millis(), r.as_ref().map(|_| "answers").map_err(|e| e.to_string()));
+        r.is_ok()
+    })
+    .await
 }
 
 // screen shorter than window (1366x768 laptops, vms): shrink window to fit, content scrolls
@@ -474,7 +522,7 @@ fn quit_on_signal(app: AppHandle) {
             _ = int.recv() => {}
             _ = hup.recv() => {}
         }
-        eprintln!("[*] Quit signal: stopping cast first");
+        logln!("[*] Quit signal: stopping cast first");
         app.exit(0);
     });
 }
@@ -488,6 +536,7 @@ pub fn run() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 
+    libremp_core::log::init("app", env!("CARGO_PKG_VERSION"));
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
@@ -517,7 +566,7 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                eprintln!("[*] Quitting: stop cast, restore Wi-Fi");
+                logln!("[*] Quitting: stop cast, restore Wi-Fi");
                 let state = app.state::<AppState>();
                 stop_cast_blocking(&state, Duration::from_secs(4));
                 let prev = lock(&state.prev_wifi).take();

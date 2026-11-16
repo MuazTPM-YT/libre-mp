@@ -31,7 +31,7 @@ pub fn is_projector_ssid(ssid: &str) -> bool {
 }
 
 // command that never flashes console window on windows
-fn cmd(program: &str) -> Command {
+pub(crate) fn cmd(program: &str) -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(program);
     #[cfg(windows)]
@@ -258,10 +258,15 @@ pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
         Some(pw) => nmcli(&["dev", "wifi", "connect", ssid, "password", pw]),
         None => nmcli(&["dev", "wifi", "connect", ssid]),
     };
+    let t = std::time::Instant::now();
     let mut out = attempt()?;
+    log_join(ssid, password, &out, t);
     if !out.status.success() && text(&out).contains("key-mgmt") {
+        logln!("[wifi] stale saved profile for {ssid:?} without key; deleting it once and retrying");
         let _ = nmcli(&["connection", "delete", "id", ssid]);
+        let t = std::time::Instant::now();
         out = attempt()?;
+        log_join(ssid, password, &out, t);
     }
     if out.status.success() {
         Ok(())
@@ -332,14 +337,18 @@ pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
             return Err(format!("Could not add the Wi-Fi profile: {}", text(&added)));
         }
     }
+    let t = std::time::Instant::now();
     let out = cmd("netsh")
         .args(["wlan", "connect", &format!("name={ssid}")])
         .output()
         .map_err(|e| format!("Could not run netsh: {e}"))?;
+    log_join(ssid, password, &out, t);
     if !out.status.success() {
         return Err(format!("Could not join {ssid}: {}", text(&out)));
     }
-    wait_until_joined(ssid)
+    let joined = wait_until_joined(ssid);
+    logln!("[wifi] netsh join wait result after {} ms: {joined:?}", t.elapsed().as_millis());
+    joined
 }
 
 // netsh connect return early. poll till on target ssid or clearly failed
@@ -420,7 +429,9 @@ pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
     if let Some(pw) = password.filter(|p| !p.is_empty()) {
         c.arg(pw);
     }
+    let t = std::time::Instant::now();
     let out = c.output().map_err(|e| format!("Could not run networksetup: {e}"))?;
+    log_join(ssid, password, &out, t);
     let said = text(&out);
     let lc = said.to_lowercase();
     if out.status.success() && !lc.contains("could not") && !lc.contains("error") && !lc.contains("failed to join") {
@@ -452,8 +463,20 @@ fn restore_command(id: &str) -> Command {
 
 // ── shared ──────────────────────────────────────────────────────────────────
 
+// join command result in log, password replaced
+fn log_join(ssid: &str, password: Option<&str>, out: &Output, started: std::time::Instant) {
+    logln!(
+        "[wifi] join {ssid:?} (password {}) -> {} in {} ms: {}",
+        if password.is_some_and(|p| !p.is_empty()) { "given, redacted" } else { "none" },
+        out.status,
+        started.elapsed().as_millis(),
+        crate::log::redact(&text(out), &[password.unwrap_or_default()])
+    );
+}
+
 // go back to old wi-fi. no wait, so app can quit while os reconnects
 pub fn restore(id: &str) {
+    logln!("[wifi] going back to previous Wi-Fi {id:?}");
     let spawned = restore_command(id).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     if let Ok(mut child) = spawned {
         std::thread::spawn(move || {
