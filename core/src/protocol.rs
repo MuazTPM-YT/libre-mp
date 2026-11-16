@@ -1,6 +1,6 @@
 use byteorder::{LittleEndian, WriteBytesExt};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -96,6 +96,108 @@ fn projector_candidates(override_ip: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
     let mut seen = std::collections::HashSet::new();
     all.retain(|ip| seen.insert(*ip));
     all
+}
+
+// how long a udp search listens for answers
+pub const SEARCH_WAIT: Duration = Duration::from_secs(2);
+
+// iProjection's udp search: bare 20-byte eemp header, cmd 1 broadcast / 2 unicast, length 0 (EMP_NMANG FUN_18000fad0)
+pub fn search_packet(my_ip: Ipv4Addr, broadcast: bool) -> Vec<u8> {
+    eemp_header(my_ip, if broadcast { 1 } else { 2 }, 0)
+}
+
+// 255.255.255.255, then each attached subnet's broadcast (linux route table), so every interface gets the search
+pub fn broadcast_addresses() -> Vec<Ipv4Addr> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut out = vec![Ipv4Addr::BROADCAST];
+    #[cfg(target_os = "linux")]
+    if let Ok(table) = std::fs::read_to_string("/proc/net/route") {
+        for line in table.lines().skip(1) {
+            let c: Vec<&str> = line.split_whitespace().collect();
+            if c.len() < 8 || c[1] == "00000000" || c[0] == "lo" {
+                continue;
+            }
+            if let (Ok(dst), Ok(mask)) = (u32::from_str_radix(c[1], 16), u32::from_str_radix(c[7], 16)) {
+                // kernel stores both little-endian; or-ing the inverted mask works the same
+                let b = Ipv4Addr::from((dst | !mask).to_le_bytes());
+                if mask != 0 && mask != u32::MAX && !out.contains(&b) {
+                    out.push(b);
+                }
+            }
+        }
+    }
+    out
+}
+
+// projector name from a search answer (0x0003, name at payload 4..36); none = not a projector answer
+pub fn search_reply_name(datagram: &[u8]) -> Option<String> {
+    eemp_messages(datagram).into_iter().find(|(cmd, _)| *cmd == CMD_REGISTER_INFO).map(|(_, p)| {
+        let name: Vec<u8> = p.get(4..36).unwrap_or_default().iter().copied().take_while(|&b| b != 0).collect();
+        String::from_utf8_lossy(&name).into_owned()
+    })
+}
+
+// our address on the way to `dest`, for the eemp sender field
+fn source_ip_for(dest: SocketAddr) -> Ipv4Addr {
+    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| {
+        s.set_broadcast(true)?;
+        s.connect(dest)?;
+        s.local_addr()
+    });
+    match probe {
+        Ok(SocketAddr::V4(a)) => *a.ip(),
+        _ => Ipv4Addr::UNSPECIFIED,
+    }
+}
+
+// udp search like iProjection: send from `from_port` (3620, where it also listens), collect who answers
+// with projector info. ponytail: sends twice and waits `wait`; iProjection retries on its own timer
+pub fn udp_search(from_port: u16, dests: &[SocketAddr], wait: Duration) -> Vec<(Ipv4Addr, String)> {
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, from_port)).or_else(|e| {
+        logln!("[search] udp port {from_port} busy ({e}); searching from a random port, answers sent to {from_port} will be missed");
+        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+    });
+    let sock = match sock {
+        Ok(s) => s,
+        Err(e) => {
+            logln!("[search] no udp socket: {e}");
+            return Vec::new();
+        }
+    };
+    if let Err(e) = sock.set_broadcast(true) {
+        logln!("[search] broadcast not allowed: {e}");
+    }
+    let start = Instant::now();
+    let mut sent_twice = false;
+    let send_all = |sock: &UdpSocket| {
+        for d in dests {
+            let pkt = search_packet(source_ip_for(*d), true);
+            match sock.send_to(&pkt, d) {
+                Ok(_) => logln!("[search] -> {d}: {}", crate::log::hex(&pkt)),
+                Err(e) => logln!("[search] -> {d} not sent: {e} (os error {:?})", e.raw_os_error()),
+            }
+        }
+    };
+    send_all(&sock);
+    let mut found: Vec<(Ipv4Addr, String)> = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Some(left) = wait.checked_sub(start.elapsed()).filter(|l| !l.is_zero()) {
+        if !sent_twice && start.elapsed() >= wait / 2 {
+            send_all(&sock);
+            sent_twice = true;
+        }
+        let _ = sock.set_read_timeout(Some(left.min(Duration::from_millis(200))));
+        let Ok((n, peer)) = sock.recv_from(&mut buf) else { continue };
+        logln!("[search] <- {peer}, {n} bytes: {}", crate::log::hex(&buf[..n]));
+        if let (SocketAddr::V4(p), Some(name)) = (peer, search_reply_name(&buf[..n])) {
+            if !found.iter().any(|(ip, _)| ip == p.ip()) {
+                logln!("[search] projector {:?} at {}", name, p.ip());
+                found.push((*p.ip(), name));
+            }
+        }
+    }
+    logln!("[search] done in {} ms, found {found:?}", start.elapsed().as_millis());
+    found
 }
 
 // tcp connect: no nagle, keepalive, bounded. every try logged with time + os error
@@ -549,18 +651,31 @@ impl EpsonClient {
         keyword: Option<&str>,
     ) -> io::Result<Self> {
         // ── 1. Registration: find the projector on the first address that answers
-        let candidates = projector_candidates(proj_ip_override);
+        let mut candidates = projector_candidates(proj_ip_override);
         logln!("[*] 1. Looking for the projector on port {PORT_CONTROL}: {candidates:?}");
         logln!("[net] address given: {proj_ip_override:?}, default gateways: {:?}", default_gateways());
-        let mut found = None;
-        for ip in &candidates {
-            match open(*ip, PORT_CONTROL) {
-                Ok(s) => {
-                    found = Some((*ip, s));
-                    break;
+        let first_answer = |ips: &[Ipv4Addr]| {
+            ips.iter().find_map(|ip| match open(*ip, PORT_CONTROL) {
+                Ok(s) => Some((*ip, s)),
+                Err(e) => {
+                    logln!("[*]    {ip}: {e}");
+                    None
                 }
-                Err(e) => logln!("[*]    {ip}: {e}"),
-            }
+            })
+        };
+        let mut found = first_answer(&candidates);
+        // no answer on the usual addresses: ask the network, like iProjection's udp broadcast search
+        if found.is_none() {
+            logln!("[*]    No answer there; searching by UDP broadcast like iProjection...");
+            let dests: Vec<SocketAddr> =
+                broadcast_addresses().into_iter().map(|b| SocketAddr::from((b, PORT_CONTROL))).collect();
+            let hits: Vec<Ipv4Addr> = udp_search(PORT_CONTROL, &dests, SEARCH_WAIT)
+                .into_iter()
+                .map(|(ip, _)| ip)
+                .filter(|ip| !candidates.contains(ip))
+                .collect();
+            found = first_answer(&hits);
+            candidates.extend(hits);
         }
         let (proj_ip, mut s_reg) = found.ok_or_else(|| {
             io::Error::new(
@@ -816,30 +931,25 @@ fn log_registration(reg: &[u8], id: &ProjectorIdentity) {
     );
 }
 
-// listens on tcp + udp while casting and logs anyone who calls in. iProjection always runs a tcp 3620
-// listener on the pc too; this shows if a projector ever uses it. logs only, never answers
+// listens on tcp while casting and logs anyone who calls in. iProjection always runs a tcp 3620
+// listener on the pc too; this shows if a projector ever uses it. logs only, never answers.
+// udp 3620 stays free for the search, which logs every datagram it gets
 pub struct CallbackCatcher {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     thread: Option<std::thread::JoinHandle<()>>,
     pub tcp_port: Option<u16>,
-    pub udp_port: Option<u16>,
 }
 
 impl CallbackCatcher {
-    // bind both on all addresses; a port already taken is logged and skipped. `hide` bytes show as '*' in the log
+    // bind on all addresses; a port already taken is logged and skipped. `hide` bytes show as '*' in the log
     pub fn start(port: u16, hide: Vec<Vec<u8>>) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
         let tcp = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).and_then(|l| l.set_nonblocking(true).map(|_| l));
-        let udp = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).and_then(|u| u.set_nonblocking(true).map(|_| u));
-        let (tcp, udp) = (
-            tcp.inspect_err(|e| logln!("[catch] tcp port {port} not opened: {e}")).ok(),
-            udp.inspect_err(|e| logln!("[catch] udp port {port} not opened: {e}")).ok(),
-        );
+        let tcp = tcp.inspect_err(|e| logln!("[catch] tcp port {port} not opened: {e}")).ok();
         let tcp_port = tcp.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port());
-        let udp_port = udp.as_ref().and_then(|u| u.local_addr().ok()).map(|a| a.port());
-        logln!("[catch] listening for projector call-backs: tcp {tcp_port:?}, udp {udp_port:?} (a firewall can still block them)");
+        logln!("[catch] listening for projector call-backs: tcp {tcp_port:?} (a firewall can still block them)");
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (s, log) = (stop.clone(), seen.clone());
@@ -874,14 +984,11 @@ impl CallbackCatcher {
                         }
                         note(format!("tcp call from {peer}, sent {} bytes: {}", got.len(), shown(&got)));
                     }
-                    while let Some(Ok((n, peer))) = udp.as_ref().map(|u| u.recv_from(&mut buf)) {
-                        note(format!("udp from {peer}, {n} bytes: {}", shown(&buf[..n])));
-                    }
                     std::thread::sleep(Duration::from_millis(50));
                 }
             })
             .ok();
-        CallbackCatcher { stop, seen, thread, tcp_port, udp_port }
+        CallbackCatcher { stop, seen, thread, tcp_port }
     }
 
     // one line per call caught so far
@@ -1048,22 +1155,70 @@ fn enable_tcp_keepalive(stream: &TcpStream) {
 mod tests {
     use super::*;
 
-    // tcp caller and udp datagram both get written down, bytes and all
+    // projector info reply (0x0003) the way a projector frames it
+    fn info_reply(name: &[u8]) -> Vec<u8> {
+        let mut p = vec![1, 0, 0, 0];
+        let mut n = [0u8; 32];
+        n[..name.len()].copy_from_slice(name);
+        p.extend_from_slice(&n);
+        p.resize(74, 0);
+        let mut m = eemp_header(Ipv4Addr::new(192, 168, 88, 2), CMD_REGISTER_INFO, p.len() as u32);
+        m.extend_from_slice(&p);
+        m
+    }
+
+    // same 20 bytes iProjection sends: magic, sender ip, cmd 1 (broadcast) or 2, length 0
     #[test]
-    fn catcher_logs_tcp_and_udp_callers() {
+    fn search_packet_is_bare_header() {
+        let ip = Ipv4Addr::new(192, 168, 88, 2);
+        assert_eq!(hex::decode("45454d5030313030c0a858020100000000000000").unwrap(), search_packet(ip, true));
+        assert_eq!(search_packet(ip, false)[12..16], [2, 0, 0, 0]);
+    }
+
+    // projector info gives a name; our own echoed search does not
+    #[test]
+    fn search_reply_names_projector_only() {
+        assert_eq!(search_reply_name(&info_reply(b"RESEARCHLAB")), Some("RESEARCHLAB".into()));
+        assert_eq!(search_reply_name(&search_packet(Ipv4Addr::LOCALHOST, true)), None);
+        assert_eq!(search_reply_name(b"junk"), None);
+        assert_eq!(broadcast_addresses()[0], Ipv4Addr::BROADCAST);
+    }
+
+    // fake projector answers a udp search; search finds it once, with its name
+    #[test]
+    fn udp_search_finds_answering_projector() {
+        let fake = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let at = fake.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            fake.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (n, from) = fake.recv_from(&mut buf).unwrap();
+            fake.send_to(&info_reply(b"MOCKPROJ"), from).unwrap();
+            fake.send_to(&info_reply(b"MOCKPROJ"), from).unwrap();
+            buf[..n].to_vec()
+        });
+        let found = udp_search(0, &[at], Duration::from_millis(800));
+        let got = t.join().unwrap();
+        assert_eq!(got.len(), 20, "bare header");
+        assert_eq!(got[..8], *b"EEMP0100");
+        assert_eq!(got[12..20], [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(found, vec![(Ipv4Addr::LOCALHOST, "MOCKPROJ".to_string())]);
+    }
+
+    // tcp caller gets written down, bytes and all, secrets masked
+    #[test]
+    fn catcher_logs_tcp_callers() {
         let catcher = CallbackCatcher::start(0, vec![b"0100".to_vec()]);
-        let (tcp, udp) = (catcher.tcp_port.unwrap(), catcher.udp_port.unwrap());
+        let tcp = catcher.tcp_port.unwrap();
         let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, tcp)).unwrap();
         c.write_all(b"EEMP0100").unwrap();
         drop(c);
-        std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().send_to(&[1, 2, 3], (Ipv4Addr::LOCALHOST, udp)).unwrap();
         let start = Instant::now();
-        while catcher.seen().len() < 2 {
+        while catcher.seen().is_empty() {
             assert!(start.elapsed() < Duration::from_secs(10), "caught {:?}", catcher.seen());
             std::thread::sleep(Duration::from_millis(20));
         }
         let seen = catcher.seen();
         assert!(seen.iter().any(|l| l.starts_with("tcp call from 127.0.0.1") && l.ends_with("8 bytes: 45454d502a2a2a2a")), "{seen:?}");
-        assert!(seen.iter().any(|l| l.starts_with("udp from 127.0.0.1") && l.ends_with("3 bytes: 010203")), "{seen:?}");
     }
 }

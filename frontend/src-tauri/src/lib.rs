@@ -269,25 +269,29 @@ async fn forget_projector(key: String) -> Result<(), String> {
 // broadcast epson discovery probes, collect who answers in 2s
 #[tauri::command]
 async fn discover_projectors() -> Result<Vec<ProjectorInfo>, String> {
+    use libremp_core::protocol;
     use tokio::net::UdpSocket;
 
     logln!("[ui] lan discovery start");
+    // iProjection's own udp search (from port 3620, answers come back there), alongside esc/vp.net
+    let search = tauri::async_runtime::spawn_blocking(|| {
+        let dests: Vec<std::net::SocketAddr> =
+            protocol::broadcast_addresses().into_iter().map(|b| (b, protocol::PORT_CONTROL).into()).collect();
+        protocol::udp_search(protocol::PORT_CONTROL, &dests, protocol::SEARCH_WAIT)
+    });
     let socket = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| e.to_string())?;
     socket.set_broadcast(true).map_err(|e| e.to_string())?;
 
-    // esc/vp.net hello (0x01) + connect (0x03, older firmware) on 3629; eemp probe on 3620
+    // esc/vp.net hello (0x01) + connect (0x03, older firmware) on 3629
     let hello = b"ESC/VP.net\x10\x01\x00\x00\x00\x00";
     let connect = b"ESC/VP.net\x10\x03\x00\x00\x00\x00";
-    let eemp_probe = b"EEMP0100\x00\x00\x00\x00\x02\x00\x00\x00\x30\x00\x00\x00";
-    let mut targets: Vec<String> = vec!["255.255.255.255".into()];
-    targets.extend(local_broadcasts().iter().map(|b| b.to_string()));
+    let mut targets: Vec<String> = protocol::broadcast_addresses().iter().map(|b| b.to_string()).collect();
     targets.extend(["192.168.88.255", "192.168.1.255", "192.168.0.255", "10.255.255.255"].map(String::from));
     targets.dedup();
     for b in &targets {
         let _ = socket.send_to(hello, format!("{b}:3629")).await;
         let _ = socket.send_to(connect, format!("{b}:3629")).await;
     }
-    let _ = socket.send_to(eemp_probe, "255.255.255.255:3620").await;
 
     let mut found: Vec<ProjectorInfo> = Vec::new();
     let mut buf = [0u8; 2048];
@@ -301,31 +305,17 @@ async fn discover_projectors() -> Result<Vec<ProjectorInfo>, String> {
             }
         }
     }
-    logln!("[ui] lan discovery sent to {targets:?}, found {found:?}");
-    Ok(found)
-}
-
-// broadcast address of each directly attached ipv4 net (linux route table)
-fn local_broadcasts() -> Vec<std::net::Ipv4Addr> {
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut out = Vec::new();
-    #[cfg(target_os = "linux")]
-    if let Ok(table) = std::fs::read_to_string("/proc/net/route") {
-        for line in table.lines().skip(1) {
-            let c: Vec<&str> = line.split_whitespace().collect();
-            if c.len() < 8 || c[1] == "00000000" || c[0] == "lo" {
-                continue;
-            }
-            if let (Ok(dst), Ok(mask)) = (u32::from_str_radix(c[1], 16), u32::from_str_radix(c[7], 16)) {
-                // kernel store both little-endian; or-ing inverted mask works same
-                let b = std::net::Ipv4Addr::from((dst | !mask).to_le_bytes());
-                if mask != 0 && mask != u32::MAX && !out.contains(&b) {
-                    out.push(b);
-                }
-            }
+    // search answers carry the projector's own name, so they win
+    for (ip, name) in search.await.unwrap_or_default() {
+        let ip = ip.to_string();
+        let name = if name.is_empty() { format!("Projector ({ip})") } else { name };
+        match found.iter_mut().find(|p| p.ip == ip) {
+            Some(p) => p.name = name,
+            None => found.push(ProjectorInfo { name, ip }),
         }
     }
-    out
+    logln!("[ui] lan discovery sent to {targets:?}, found {found:?}");
+    Ok(found)
 }
 
 // best readable name in discovery reply, else "Projector (ip)"
