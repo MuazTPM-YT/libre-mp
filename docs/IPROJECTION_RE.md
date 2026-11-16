@@ -133,6 +133,14 @@ Found while checking why the lab projector EBC0E9E5 fails. Ghidra 12.2 headless,
    (`FUN_180012b70`) and `FUN_1800133d0` copy payload bytes 36–43 into projector-list fields.
    RESEARCHLAB: `01 00 0b 00 00 01 00 00`. Unknown: their meaning.
 
+6. **Who picks the path** — Observed. `EMP_ENGN.dll` (SHA-256 `2ebb9a60…0a6c`) loads `EMP_PJCON.dll` with
+   `LoadLibraryW` + `GetInstanceEP` (`FUN_180003f20`). `CEngine` connect (`FUN_180004700`) passes connect-info
+   offset `0x8c` to PJCON vtable `+0x130`, adds each projector (`+0x30`), then connects (`+0x50`).
+   The exported `iProUtils_StartConnect` (`0x180006b20`) always sets offset `0x8c` to 3 (NSC10).
+   `EMP_MPPCore.dll` (`CMgrNetwork::RunConnect`, `0x1800236c0`) also loads PJCON. Unknown: the value it passes.
+   These two files were decompiled with REA 6.8.0 + Ghidra 12.1.4. Hopper 5.19 gave the same result for
+   `CEconProjectionServer::Setup` (port `0xe24`).
+
 LibreMP takes only the NSC10 path. While casting, it listens on TCP and UDP 3620 and logs any call-back
 (`protocol::CallbackCatcher`). It does not answer one yet.
 
