@@ -7,6 +7,11 @@ The code keeps one short comment per function (see `CLAUDE.md`). The longer reas
 Ground truth is a Windows iProjection session capture: `git show b1a85c2:test.pcap` (client `192.168.88.2`, projector `192.168.88.1`). `core/tests/handshake_snapshot.rs` locks the control-channel bytes to it. The real MAC is replaced with a fake one, because the MAC only passes through.
 
 - **Ports.** Control is on TCP 3620 (EEMP). Video and audio are on TCP 3621 (EPRD).
+- **UDP search (from iProjection, `docs/IPROJECTION_RE.md` §3b item 8).** If no usual address answers, LibreMP
+  sends iProjection's search: a bare 20-byte header, command `0x0001`, length 0, from UDP port 3620 to
+  `255.255.255.255:3620` and to each attached subnet's broadcast address. Projectors answer with `0x0003` to UDP 3620.
+  Every address that answers is then tried. The app's "Projectors Nearby" list uses the same search.
+  An active firewall (ufw, firewalld) drops these answers unless UDP 3620 is open.
 - **Where the projector is.** In Simple AP / Quick Connect mode the projector is the DHCP server and gives itself out as the router. So its address is a default gateway. We try every default gateway, because a laptop also on Ethernet or a VPN has several. Order: an explicit IP (from the QR code), then the gateways, then `192.168.88.1`.
 - **Bounded connects.** Each connect times out after 3 s. A wrong address must fail in seconds, not in the OS's ~2 minutes.
 - **Registration (`0x0002`).** It is 68 bytes; older code sent 64. The projector answers with its name (`0x0003`, `payload[4..36]`) and MAC (`0x0015`, `payload[0..6]`; `0x0003` `payload[48..54]` as a fallback). The Windows client uses these for login, so no password or SSID parsing is needed.
@@ -36,7 +41,8 @@ Ground truth is a Windows iProjection session capture: `git show b1a85c2:test.pc
 - Secrets: the Wi-Fi password and the keyword never reach the file. The login is logged with an empty keyword
   field. The projector MAC is logged, because the projector sends it in clear. On Quick Connect projectors the
   default Wi-Fi password is that MAC.
-- **Call-back catcher.** While casting, LibreMP listens on TCP and UDP 3620 and logs anyone who calls in. iProjection
+- **Call-back catcher.** While casting, LibreMP listens on TCP 3620 and logs anyone who calls in. UDP 3620 is left
+  free for the search, which logs every datagram it receives. iProjection
   also runs a TCP 3620 listener on the PC (see `docs/IPROJECTION_RE.md` §3b). A firewall can block it.
   The log also warns when a projector does not report `UniDirectionalTCPConnect`.
 

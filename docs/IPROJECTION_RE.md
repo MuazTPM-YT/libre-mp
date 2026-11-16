@@ -176,7 +176,16 @@ Found while checking why the lab projector EBC0E9E5 fails. Ghidra 12.2 headless,
      command `0x11` = a status update; its own echoed command 1 or 10 is ignored.
    - The fixed search list (`CreateFixedSearchIPList`, `FUN_1800211f0`) holds only known projectors' addresses
      or names resolved by DNS; there is no built-in address list.
-   - Unknown: the exact payload of the UDP command (`CEasyCommand::GetCreateCmdData`).
+   - **The UDP search packet is a bare 20-byte header, length 0.** `CEasyCommand`'s constructor sets its
+     header-only flag (`[obj+0x4c] = 1`, `0x18000fb5e`). `GetCreateCmdData` inside `FUN_180012160` tests it
+     (`0x18001230f`, `0x1800124af`), allocates 0x14 bytes, writes length `r14d` = 0 (`0x18001262e`) and skips the body
+     copy (`0x180012632`). The 48-byte body in the RESEARCHLAB capture belongs to the TCP search, which LibreMP
+     already sends byte for byte.
+   - The sending socket sets `SO_BROADCAST` and `SO_REUSEADDR`, binds the local NIC address, sends and closes
+     (`FUN_180013cf0`). Answers are read by `CEconServer::Run` (`FUN_1800269f0`) on a UDP socket bound to the port in
+     field `0x1288`, set to `0xe24` (3620) at `0x180029d9c`.
+   - LibreMP does the same since this change (`protocol::udp_search`): from UDP 3620, to `255.255.255.255` and each
+     subnet broadcast, used when the usual addresses do not answer and for the "Projectors Nearby" list.
 
 **Correction (2026-11-16):** an earlier note here said EBC0E9E5 likely fails because it needs the old call-back path.
 Items 6–7 show iProjection 4.10 never takes that path, so that is unlikely. The cause is still unknown; the first log
