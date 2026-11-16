@@ -167,6 +167,16 @@ Found while checking why the lab projector EBC0E9E5 fails. Ghidra 12.2 headless,
    The PC's TCP 3620 listener still exists in NSC10 (`CEconProjectionServerNSC10::Run`).
 8. **Search** — Observed. `EMP_NMANG.dll` `CEconSearchManager::SearchEx` (`FUN_1800207d0`) can search by UDP broadcast,
    UDP unicast and TCP unicast. The RESEARCHLAB capture shows only TCP to `192.168.88.1:3620`, no UDP on 3620.
+   - The search command is built by `FUN_18000fad0` (`CEasyCommand`): `EEMP0100`, sender IPv4, command
+     `(broadcast ? 1 : 2)`. So a **UDP broadcast search uses command `0x0001`**, unicast uses `0x0002` (the one in
+     the capture). `FUN_180012160` sends it to `255.255.255.255` (`0xffffffff`).
+   - `FUN_180013cf0` sends it from a UDP socket (`socket(AF_INET, SOCK_DGRAM)`, `SO_BROADCAST`) to the port in
+     search-manager field `0x564`, which the constructor sets to `0xe24` (3620) at `0x180029d0b`.
+   - Replies are read by `CEconClient::AnalysisEconSearchData` (`FUN_180012b70`): command 3 = projector info,
+     command `0x11` = a status update; its own echoed command 1 or 10 is ignored.
+   - The fixed search list (`CreateFixedSearchIPList`, `FUN_1800211f0`) holds only known projectors' addresses
+     or names resolved by DNS; there is no built-in address list.
+   - Unknown: the exact payload of the UDP command (`CEasyCommand::GetCreateCmdData`).
 
 **Correction (2026-11-16):** an earlier note here said EBC0E9E5 likely fails because it needs the old call-back path.
 Items 6–7 show iProjection 4.10 never takes that path, so that is unlikely. The cause is still unknown; the first log
