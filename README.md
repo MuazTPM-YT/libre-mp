@@ -59,7 +59,6 @@ Each start writes a log to `logs/` in this folder (or `~/.local/state/libremp/lo
 
 ### Known limitations
 - Windows and macOS are built and unit-tested in CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Casting to real hardware from Windows and macOS still needs a person with a projector to try it.
-- Some older Epson projectors connect by calling the computer back (iProjection's old "NSC" path). LibreMP does not support that yet; its log shows when it happens.
 - If a projector shows broken or stale areas, force whole frames: start the app with `LIBREMP_FULL_FRAMES=1`, or pass `--full-frames` to the CLI.
 
 ### Checking screen capture without a projector

@@ -36,8 +36,8 @@ Ground truth is a Windows iProjection session capture: `git show b1a85c2:test.pc
 - Secrets: the Wi-Fi password and the keyword never reach the file. The login is logged with an empty keyword
   field. The projector MAC is logged, because the projector sends it in clear. On Quick Connect projectors the
   default Wi-Fi password is that MAC.
-- **Call-back catcher.** While casting, LibreMP listens on TCP and UDP 3620 and logs anyone who calls in. iProjection's
-  old path has the projector call the PC back on that port (see `docs/IPROJECTION_RE.md` §3b). A firewall can block it.
+- **Call-back catcher.** While casting, LibreMP listens on TCP and UDP 3620 and logs anyone who calls in. iProjection
+  also runs a TCP 3620 listener on the PC (see `docs/IPROJECTION_RE.md` §3b). A firewall can block it.
   The log also warns when a projector does not report `UniDirectionalTCPConnect`.
 
 ## Video frames (EPRD)

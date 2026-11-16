@@ -370,7 +370,7 @@ impl ProjectorCaps {
         .collect()
     }
 
-    // projector takes every tcp link from pc. not set = iProjection's old path: projector calls pc back on tcp 3620
+    // flag byte 0 bit 7. RESEARCHLAB sets it; what iProjection does without it is not traced yet
     pub fn unidirectional_tcp(&self) -> bool {
         self.flag(0, 7)
     }
@@ -789,9 +789,8 @@ fn log_caps(c: &ProjectorCaps) {
         logln!("[!]    Projector sent no function flags (capability record 8). It may be an older model.");
     } else if !c.unidirectional_tcp() {
         logln!(
-            "[!]    Projector does not report UniDirectionalTCPConnect (flag byte 0 bit 7). iProjection then expects \
-             the projector to call this PC back on TCP {PORT_CONTROL} (its old 'NSC' path). LibreMP does not support \
-             that path yet; the call-back catcher logs it if it happens."
+            "[!]    Projector does not report UniDirectionalTCPConnect (flag byte 0 bit 7); RESEARCHLAB does. \
+             iProjection also listens on TCP {PORT_CONTROL} on the PC; the call-back catcher logs any call that arrives."
         );
     }
 }
@@ -817,8 +816,8 @@ fn log_registration(reg: &[u8], id: &ProjectorIdentity) {
     );
 }
 
-// listens on tcp + udp while casting and logs anyone who calls in. iProjection's old path has the projector
-// call the pc back on tcp 3620; this shows if a projector does that. logs only, never answers
+// listens on tcp + udp while casting and logs anyone who calls in. iProjection always runs a tcp 3620
+// listener on the pc too; this shows if a projector ever uses it. logs only, never answers
 pub struct CallbackCatcher {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,

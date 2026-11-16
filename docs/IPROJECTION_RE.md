@@ -141,6 +141,21 @@ Found while checking why the lab projector EBC0E9E5 fails. Ghidra 12.2 headless,
    These two files were decompiled with REA 6.8.0 + Ghidra 12.1.4. Hopper 5.19 gave the same result for
    `CEconProjectionServer::Setup` (port `0xe24`).
 
+7. **iProjection 4.10 always uses NSC10** — Observed. `EMP_MPPCore.dll` `CMgrNetwork::Initialize`
+   (`0x180025fc0`) logs `nApplicationKind:3` and passes 3 at init-struct offset 4 to the engine
+   (`m_cMgrEngine.Initialize`, `CEngine` vtable `+0x10`). The engine copies it to PJCON init (`FUN_18026a9f0`), which
+   creates `CProjectorManagerNSC10`. `CMgrNetwork::RunConnect` (`0x1800236c0`) sets connect-info offset `0x8c` to −1,
+   and PJCON `FUN_18026a530` treats −1 as "keep the current type". **So the NSC path (UDP request, projector
+   call-back) is never used by this app.** It belongs to other application kinds.
+   The NSC10 client always sends the connect command over its own TCP link (`FUN_180238890`, `SendTCP()`), the same
+   way LibreMP does. The PC's TCP 3620 listener still exists in NSC10 (`CEconProjectionServerNSC10::Run`).
+8. **Search** — Observed. `EMP_NMANG.dll` `CEconSearchManager::SearchEx` (`FUN_1800207d0`) can search by UDP broadcast,
+   UDP unicast and TCP unicast. The RESEARCHLAB capture shows only TCP to `192.168.88.1:3620`, no UDP on 3620.
+
+**Correction (2026-11-16):** an earlier note here said EBC0E9E5 likely fails because it needs the old call-back path.
+Items 6–7 show iProjection 4.10 never takes that path, so that is unlikely. The cause is still unknown; the first log
+from that projector should show it.
+
 LibreMP takes only the NSC10 path. While casting, it listens on TCP and UDP 3620 and logs any call-back
 (`protocol::CallbackCatcher`). It does not answer one yet.
 
@@ -151,7 +166,7 @@ LibreMP takes only the NSC10 path. While casting, it listens on TCP and UDP 3620
 - The AES key exchange and which bytes are encrypted.
 - The meaning of the 8 bytes at connect payload offset 5, and of the flag bytes at offset 44.
 - Whether RESEARCHLAB accepts a different client resolution when the capability allows it.
-- Which projector field makes iProjection choose the NSC or NSC10 path, and the full old-path message order.
+- What iProjection does when a projector lacks `UniDirectionalTCPConnect`.
 
 ## 5. How to repeat
 
