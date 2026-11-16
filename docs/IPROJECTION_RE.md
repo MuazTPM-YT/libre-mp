@@ -108,6 +108,34 @@ Programs that matter (from the x64 MSI, names from each file's version resource)
    (`SendWebRTCOfferSDP`), dynamic resolution change (`SendUpdateClientResolution`), TCP search
    and "display keyword" request (`EMP_NMANG.dll`).
 
+## 3b. Two connect paths: old "NSC" and new "NSC10" (added 2026-11-16)
+
+Found while checking why the lab projector EBC0E9E5 fails. Ghidra 12.2 headless, same `EMP_PJCON.dll`
+(SHA-256 `4c70d248…4581`). REA 6.8.0 refused Ghidra 12.2, so Ghidra ran directly.
+
+1. **Two client stacks** — Observed. `CProjectorManagerNSC` + `CEconProjectionClientNSC` (manager type 0) and
+   `CProjectorManagerNSC10` + `CEconProjectionClientNSC10` (type 3). The factory is `FUN_180271f70`. The type comes
+   from the caller (`FUN_18026a9f0`, connect info offset 4), so the choice is made outside `EMP_PJCON.dll`.
+   Unknown: which projector field selects it.
+2. **The PC listens on TCP 3620** — Observed. Both managers call `CreateEconServer` (vtable `+0x1b0`) before they
+   connect. `CEconProjectionServer::Setup` (`FUN_18023ac70`) sets port `0xe24` (3620).
+   `CEconProjectionServerNSC::Run` (`FUN_18023b1c0`) opens a TCP socket, sets `SO_REUSEADDR`, binds, listens
+   (backlog 4), and accepts. It keeps the accepted socket as the control ("Econ") socket of the client whose
+   projector address matches the caller.
+3. **The old path sends the connect request by UDP** — Observed. `CEconProjectionClientNSC::SendEconConnectCommand`
+   (`FUN_18022d9c0`) sends over the open TCP link only when projector-info field `0x698` is 1. Otherwise it calls
+   `CEconProjectionClientNetwork::SendUDP` (`FUN_18022a030`): a datagram to the projector's port 3620
+   (`SO_BROADCAST` + `SO_REUSEADDR` set). The projector then calls the PC back on TCP 3620.
+   The NSC10 client always connects by TCP first (`FUN_18023a240`).
+4. **Flag `UniDirectionalTCPConnect` (byte 0, bit 7)** — Observed in the logger. **Inferred:** a projector without
+   it uses the call-back. RESEARCHLAB has it (`0x9f`). In the RESEARCHLAB capture, every TCP link goes from the PC.
+5. **The search reply (`0x0003`) is read by `EMP_NMANG.dll`** — Observed. `CEconClient::AnalysisEconSearchData`
+   (`FUN_180012b70`) and `FUN_1800133d0` copy payload bytes 36–43 into projector-list fields.
+   RESEARCHLAB: `01 00 0b 00 00 01 00 00`. Unknown: their meaning.
+
+LibreMP takes only the NSC10 path. While casting, it listens on TCP and UDP 3620 and logs any call-back
+(`protocol::CallbackCatcher`). It does not answer one yet.
+
 ## 4. Still unknown
 
 - **Projector Keyword placement.** Not yet found in the code. LibreMP's placement (16 bytes after
@@ -115,6 +143,7 @@ Programs that matter (from the x64 MSI, names from each file's version resource)
 - The AES key exchange and which bytes are encrypted.
 - The meaning of the 8 bytes at connect payload offset 5, and of the flag bytes at offset 44.
 - Whether RESEARCHLAB accepts a different client resolution when the capability allows it.
+- Which projector field makes iProjection choose the NSC or NSC10 path, and the full old-path message order.
 
 ## 5. How to repeat
 

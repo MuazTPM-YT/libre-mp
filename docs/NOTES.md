@@ -22,6 +22,24 @@ Ground truth is a Windows iProjection session capture: `git show b1a85c2:test.pc
 - **Goodbye.** On stop, Windows sends `0x0104`, and the projector replies `0x0105` and frees the session at once. We do the same. The desktop app also does it when it quits.
   - The reply can take more than 1 s (we measured 0.9 s to 1.24 s). We wait up to 3 s for `0x0105` before we close the sockets. If we close first, the reply arrives at a closed socket and the kernel sends a reset. The projector then treats the session as a lost link and keeps the last picture on screen.
 
+## Run logs (`core/src/log.rs`)
+
+- One file per start: `logs/libremp-<UTC time>-<app|cli>-<pid>.log` in the repo. If the source tree is gone, the
+  file goes to `~/.local/state/libremp/logs/` (macOS `~/Library/Logs/LibreMP`, Windows `%LOCALAPPDATA%\LibreMP\logs`).
+  The 50 newest files are kept. `logs/` is gitignored.
+- Every line has a UTC time (ms) and the thread name. Everything printed before still goes to stderr.
+- Contents: system header (OS, distro, kernel, desktop variables), a network snapshot on every connect try
+  (addresses, routes, neighbours, NetworkManager devices, Wi-Fi list with security, firewall services), the Wi-Fi
+  join command and its answer, the QR record, every TCP connect with its time and OS error, every control
+  message in full hex, every capability record and function flag, the first video frames, every app action,
+  and panics with a backtrace.
+- Secrets: the Wi-Fi password and the keyword never reach the file. The login is logged with an empty keyword
+  field. The projector MAC is logged, because the projector sends it in clear. On Quick Connect projectors the
+  default Wi-Fi password is that MAC.
+- **Call-back catcher.** While casting, LibreMP listens on TCP and UDP 3620 and logs anyone who calls in. iProjection's
+  old path has the projector call the PC back on that port (see `docs/IPROJECTION_RE.md` §3b). A firewall can block it.
+  The log also warns when a projector does not report `UniDirectionalTCPConnect`.
+
 ## Video frames (EPRD)
 
 Checked against `windows_perfect_stream.bin`: the reassembled video channel of the Windows session, 106 blocks. `core/tests/frame_builder.rs` rebuilds **all 105 JPEG blocks byte for byte**.
