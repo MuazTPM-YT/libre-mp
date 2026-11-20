@@ -194,6 +194,34 @@ from that projector should show it.
 LibreMP takes only the NSC10 path. While casting, it listens on TCP and UDP 3620 and logs any call-back
 (`protocol::CallbackCatcher`). It does not answer one yet.
 
+## 3c. Why EBC0E9E5 refused LibreMP (solved 2026-11-20)
+
+Field log `logs/libremp-20261120T035638Z-app-3787.log`: Wi-Fi, search and capabilities all worked. The projector
+answered the login with **`0x0103`**, payload `00000000 04000000 08000000`, and closed the link 6 s later.
+Decompiled with REA 6.8.0 + Ghidra 12.1.4 (`EMP_PJCON.dll`, `EMP_NMANG.dll`), checked in assembly where noted.
+
+1. **`0x0103` = `e_cmd_reject_start_session`** — Observed. `CEconProjectionClientNSC10::AnalyzeEconData`
+   (`0x180234990`, case `0x103`) logs `nErrCategory` = payload 4..8 and `nErrCause` = payload 8..12, then calls
+   `FUN_1802342d0`. For category 4 its jump table maps cause 1 → −415 `CONNECT_MAX`, 2 → −416 `CONNECT_MIRRORING`,
+   3 → −402 `ILLEGAL_PROJECTORKEYWORD`, 4 → other user, 5/6 → −411 `PROJECTIONMODE`, 7 → −418 `DUPLEX_USER_ID`,
+   **8 → −419 `ENGINE_ERROR_MPP_VERSION`** (`0x180234626`: `mov [rsp+0x6c],0xfffffe5d`). Category 3 → −405
+   `APPLICATION_VERSION`. Names from `EMP_MPP.exe` enum `EMP_MPP.Model.Core.ErrorCode` (metadata Constant table).
+2. **Capability framing** — Observed in `FUN_180003d60` (`EMP_NMANG.dll`). Types 1..8 have a u8 length; type 0 and
+   types above 8 have a **u16 LE length**. The root record at payload offset 26 is type 0. LibreMP read record 10
+   one byte off before this fix. Both projectors' payloads now parse to their last byte.
+3. **Record 10 = `CapMultiPC`** — Observed. Bytes after the 3-byte header: flags (bit 0 supported, 1 moderator,
+   2 deliver, 3 thumbnail, 4 FCN, 5 PIN code), max version, min version, max users, max displays.
+   RESEARCHLAB `2f 02 02 32 04`; EBC0E9E5 **`03 01 01 32 04`** (versions 1..1).
+4. **How the login uses it** — Observed. `CopyProjectorInfo` (`FUN_180019fe0`): info `+0x6a8` = 1, 3 when flags ≠ 0,
+   7 when flags bit 1; `+0x137c` = max version; `+0x136f` = flags bit 3; `+0x1370` = flags bit 2.
+   `CEconProjectionClientNSC10::SendEconConnect` (`0x180238a10`) then writes item `0x0F` = max users (from
+   `PrepareConnectMaxUserNum`, `0x18027ff70`: the search reply's value, else the smallest record-10 max users),
+   item **`0x0D` = min(max version, 3) only when `+0x6a8` bit 2 is set**, and item `0x26` = (`0x1000` if deliver,
+   `0x1000` if thumbnail) for a single projector. LibreMP copied RESEARCHLAB's `0x0D = 2`; EBC0E9E5 supports only 1.
+5. **Login item list** — Observed. After the projector address: u32 list length (counts the item count and items),
+   u32 item count, then items: user block (`0x38` = size without its own field), projector list (tag 4), `0x0F`,
+   `0x0D`, `0x26`. LibreMP now builds these from the projector's record 10; RESEARCHLAB's bytes are unchanged.
+
 ## 4. Still unknown
 
 - **Projector Keyword placement.** Not yet found in the code. LibreMP's placement (16 bytes after
