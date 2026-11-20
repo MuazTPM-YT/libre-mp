@@ -36,8 +36,8 @@ const CMD_READY: u32 = 0x0110;
 const CMD_STREAM_GO: u32 = 0x0016;
 // bare-header keep-alive, seen in iProjection 4.10 CKeepAlive::Exec
 const CMD_KEEPALIVE: u32 = 0x000A;
-// iProjection sends it every 5 s when projector has two-way keep-alive
-const KEEPALIVE_EVERY: Duration = Duration::from_secs(5);
+// iProjection runs it in mode 2 (tcp duplex) with a 15 s interval for its app kind (CKeepAlive::StartKeepAlive)
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(15);
 
 // every ipv4 default gateway, route-table order. projector often is one
 fn default_gateways() -> Vec<Ipv4Addr> {
@@ -413,8 +413,66 @@ pub struct ProjectorCaps {
     pub flags: Vec<u8>,
     // multi-pc projection record (10): sets the version field of the login
     pub multi_pc: Option<MultiPc>,
+    // audio record (7): (encoding, parameter) pairs, encoding 0 skipped, first of each kept
+    pub audio: Vec<(u8, u8)>,
 }
 
+// pcm format iProjection sends on the audio channel, from audio record 7
+// (CAudioControllerWin::StartCapture "AUDIO_PROJECTOR": wFormatTag 1 = plain pcm)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioFormat {
+    pub rate: u32,
+    pub bits: u8,
+    pub channels: u8,
+    // encoding 2 ("RAWEX") used; else encoding 1
+    pub rawex: bool,
+}
+
+// encoding 1 rate codes, parameter bits 2..4 (PJCON FUN_18026ebd0 jump table)
+const AUDIO_RATES: [u32; 8] = [11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
+
+impl AudioFormat {
+    pub fn bytes_per_sec(&self) -> u32 {
+        self.rate * self.bits as u32 / 8 * self.channels as u32
+    }
+
+    // login byte 45 (SendEconConnect): rate code | 2 for 16-bit | 1 for stereo
+    pub fn login_code(&self) -> u8 {
+        let rate = if self.rawex {
+            // rawex path: only its 44k/22k flags set a code, 11k leaves 0
+            match self.rate {
+                44100 => 0x18,
+                22050 => 0x0c,
+                _ => 0,
+            }
+        } else {
+            match self.rate {
+                11025 => 0x00,
+                12000 => 0x04,
+                16000 => 0x08,
+                22050 => 0x0c,
+                24000 => 0x10,
+                30000 => 0x14,
+                44100 => 0x18,
+                48000 => 0x1c,
+                // 32000 is not in iProjection's list; it falls back to 22.05k's code
+                _ => 0x0c,
+            }
+        };
+        rate | if self.bits == 16 { 2 } else { 0 } | if self.channels == 2 { 1 } else { 0 }
+    }
+
+    // silent sample byte: 8-bit wave pcm is unsigned (128 = 0), 16-bit is signed
+    pub fn silence(&self) -> u8 {
+        if self.bits == 8 { 0x80 } else { 0 }
+    }
+
+    // bytes for `ms` of audio, whole sample frames only
+    pub fn bytes_for_ms(&self, ms: u32) -> usize {
+        let frame = (self.bits as u32 / 8 * self.channels as u32).max(1);
+        (self.bytes_per_sec() as u64 * ms as u64 / 1000) as usize / frame as usize * frame as usize
+    }
+}
 // capability record 10 (iProjection's CapMultiPC): flags, then version range and limits
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MultiPc {
@@ -441,6 +499,14 @@ impl ProjectorCaps {
                     })
                 }
                 8 => caps.flags = data.to_vec(),
+                // 2 header bytes, then (encoding, parameter) pairs (NMANG FUN_18000b290 / FUN_18000b4c0)
+                7 => {
+                    for pair in data.get(2..).unwrap_or_default().as_chunks::<2>().0 {
+                        if pair[0] != 0 && !caps.audio.iter().any(|a| a.0 == pair[0]) {
+                            caps.audio.push((pair[0], pair[1]));
+                        }
+                    }
+                }
                 10 if data.len() >= 5 => {
                     caps.multi_pc = Some(MultiPc {
                         flags: data[0],
@@ -479,24 +545,37 @@ impl ProjectorCaps {
         out
     }
 
-    // every known function flag, for logs (bit layout from iProjection 4.10 logger)
+    // every function flag, for logs. record 8 bytes 0..=3 (NMANG FUN_180003d60 case 8 + logger FUN_18000ac80);
+    // bytes 4..6 are MaxRectDataSize
     pub fn named_flags(&self) -> Vec<(&'static str, bool)> {
         [
             ("InterruptConnection", 0, 0),
+            ("DynamicResolutionChange", 0, 1),
             ("PauseAndResume", 0, 2),
             ("RetryConnection", 0, 3),
+            ("RectWithHeader", 0, 4),
             ("RectWithoutHeader", 0, 5),
+            ("RequiredSeparatedUpdateRectCommand", 0, 6),
             ("UniDirectionalTCPConnect", 0, 7),
             ("DES", 1, 0),
             ("AES", 1, 1),
             ("AES-EP-CTR", 1, 2),
             ("StretchJPEG", 2, 0),
+            ("ExProtocol", 2, 1),
+            ("SPRemote", 2, 2),
             ("WhiteboardSharing", 2, 3),
             ("WebRemote", 2, 4),
+            ("NotSupportNP", 2, 5),
             ("DisplayKeyword", 2, 6),
             ("ConnectionIdentifier", 2, 7),
-            ("BiDirectionalTCPKeepAlive", 8, 0),
-            ("QRConnect", 8, 6),
+            ("BiDirectionalTCPKeepAlive", 3, 0),
+            ("RectScanlined", 3, 1),
+            ("InteractivePenPositionCorrection", 3, 2),
+            ("ScreenType", 3, 3),
+            ("MPPInterruptConnectionToNP", 3, 4),
+            ("YConnectionExceptPanelSize", 3, 5),
+            ("QRConnect", 3, 6),
+            ("PicConAuth", 3, 7),
         ]
         .into_iter()
         .map(|(name, byte, bit)| (name, self.flag(byte, bit)))
@@ -513,9 +592,45 @@ impl ProjectorCaps {
         self.flags.get(byte).is_some_and(|b| b >> bit & 1 == 1)
     }
 
-    // projector wants eemp keep-alive both ways
+    // projector reports two-way tcp keep-alive (record 8 byte 3 bit 0). log only: iProjection 4.10 sends
+    // 0x000A whatever this says
     pub fn two_way_keepalive(&self) -> bool {
-        self.flag(8, 0)
+        self.flag(3, 0)
+    }
+
+    // audio format iProjection picks: encoding 2 if listed, else encoding 1 (or its zero default when the
+    // record lists neither). none = no audio record; LibreMP then keeps RESEARCHLAB's format
+    pub fn audio_format(&self) -> Option<AudioFormat> {
+        if self.audio.is_empty() {
+            return None;
+        }
+        let param = |enc: u8| self.audio.iter().find(|a| a.0 == enc).map(|a| a.1);
+        Some(match param(2) {
+            Some(p) => AudioFormat {
+                rate: if p >> 6 & 1 == 1 { 44100 } else if p >> 5 & 1 == 1 { 22050 } else { 11025 },
+                bits: if p >> 3 & 1 == 1 { 16 } else { 8 },
+                channels: if p >> 1 & 1 == 1 { 2 } else { 1 },
+                rawex: true,
+            },
+            None => {
+                let p = param(1).unwrap_or(0);
+                AudioFormat {
+                    rate: AUDIO_RATES[(p >> 2 & 7) as usize],
+                    bits: if p >> 1 & 1 == 1 { 16 } else { 8 },
+                    channels: if p & 1 == 1 { 2 } else { 1 },
+                    rawex: false,
+                }
+            }
+        })
+    }
+
+    // login byte 23 (SendEconConnect bVar37): 1 pause/resume, 2 audio on, 8 picture-control auth.
+    // no record 8 = RESEARCHLAB's 0x0b, the only value tested without one
+    pub fn connect_flags(&self, audio_on: bool) -> u8 {
+        if self.flags.is_empty() {
+            return 0x0b;
+        }
+        self.flag(0, 2) as u8 | (audio_on as u8) << 1 | (self.flag(3, 7) as u8) << 3
     }
 
     // projector can encrypt (des, aes, aes-ep-ctr); libremp sends plain, like iprojection default
@@ -606,9 +721,14 @@ pub fn auth_payload(
 
     let body: usize = items.iter().map(Vec::len).sum();
     let mut p = eemp_header(my_ip, 0x0101, (74 + 8 + body) as u32);
-    p.extend_from_slice(
-        &hex::decode("0101000000380f000000000000ffffff0000000000020f0b0004000320200001ff00ff00ff00000810000000010e0000").unwrap(),
-    );
+    // connect header (CEasyCommand::MakeReqConnect): 23 flags, 44 audio on, 45 audio format; rest as windows sent
+    let mut head =
+        hex::decode("0101000000380f000000000000ffffff0000000000020f0b0004000320200001ff00ff00ff00000810000000010e0000").unwrap();
+    let audio = audio_format(caps);
+    head[23] = caps.connect_flags(true);
+    head[44] = 1;
+    head[45] = audio.login_code();
+    p.extend_from_slice(&head);
     p.extend_from_slice(mac);
     let mut keyword_field = [0u8; 16];
     if let Some(k) = keyword {
@@ -690,9 +810,13 @@ pub struct EpsonClient {
     pub s_auth: TcpStream,
     pub s_video: TcpStream,
     pub s_aux: TcpStream,
+    // pcm format of the audio channel
+    pub audio: AudioFormat,
     // control bytes not yet a whole message
     ctl: EempBuf,
-    last_keepalive: Instant,
+    // keep-alive clock: login time, then last control send once the first 0x000A went out
+    keepalive_base: Instant,
+    keepalive_started: bool,
 }
 
 impl EpsonClient {
@@ -823,6 +947,9 @@ impl EpsonClient {
             }
         }
 
+        // iProjection starts its keep-alive clock when the login is accepted (e_cmd_started_session)
+        let login_at = Instant::now();
+
         // ── 3. Post-auth handshake: answer queries till 0x0110 ──────────
         logln!("[*]    Post-auth handshake...");
         let (mut ready, mut stream_go) = (false, false);
@@ -872,10 +999,11 @@ impl EpsonClient {
         }
 
         // ── 6. Warmup buffers ────────────────────────────────────────────
-        logln!("[*] 4. Sending warmup buffers...");
-        for size in [7276u32, 2646, 1764] {
-            s_aux.write_all(&aux_header(size))?;
-            s_aux.write_all(&vec![0u8; size as usize])?;
+        // windows' first audio packets: 165 ms, 60 ms, 40 ms (7276/2646/1764 bytes at 44100 B/s)
+        let audio = audio_format(&id.caps);
+        logln!("[*] 4. Sending warmup buffers ({audio:?}, {} B/s, silence byte 0x{:02x})...", audio.bytes_per_sec(), audio.silence());
+        for ms in [165, 60, 40] {
+            s_aux.write_all(&audio_packet(&audio, audio.bytes_for_ms(ms)))?;
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -890,8 +1018,10 @@ impl EpsonClient {
             s_auth,
             s_video,
             s_aux,
+            audio,
             ctl,
-            last_keepalive: Instant::now(),
+            keepalive_base: login_at,
+            keepalive_started: false,
         })
     }
 
@@ -933,10 +1063,37 @@ impl EpsonClient {
         };
         self.s_auth.set_nonblocking(false)?;
         read?;
-        answer_queries(&mut self.s_auth, self.my_ip, self.ctl.take())?;
-        if self.caps.two_way_keepalive() && self.last_keepalive.elapsed() >= KEEPALIVE_EVERY {
+        let msgs = self.ctl.take();
+        if msgs.iter().any(|(c, _)| *c == CMD_STATUS_QUERY) {
+            self.sent_control();
+        }
+        answer_queries(&mut self.s_auth, self.my_ip, msgs)?;
+        if self.keepalive_base.elapsed() >= KEEPALIVE_EVERY {
             send(&mut self.s_auth, "0x000A keep-alive", &eemp_header(self.my_ip, CMD_KEEPALIVE, 0))?;
-            self.last_keepalive = Instant::now();
+            self.keepalive_started = true;
+            self.keepalive_base = Instant::now();
+        }
+        Ok(())
+    }
+
+    // any control send after the first keep-alive restarts its 15 s clock (CKeepAlive::UpdateSendPJKeepAliveTime)
+    fn sent_control(&mut self) {
+        if self.keepalive_started {
+            self.keepalive_base = Instant::now();
+        }
+    }
+
+    // one control message outside the query/answer flow (the 30 s status reply)
+    pub fn send_control(&mut self, what: &str, bytes: &[u8]) -> io::Result<()> {
+        send(&mut self.s_auth, what, bytes)?;
+        self.sent_control();
+        Ok(())
+    }
+
+    // 100 ms of silence on the audio channel: 60 ms + 40 ms packets, like windows (2646 + 1764 at 44100 B/s)
+    pub fn send_audio_slice(&mut self) -> io::Result<()> {
+        for ms in [60, 40] {
+            self.s_aux.write_all(&audio_packet(&self.audio, self.audio.bytes_for_ms(ms)))?;
         }
         Ok(())
     }
@@ -958,6 +1115,21 @@ pub fn reject_reason(category: u32, cause: u32) -> String {
     format!("The projector refused the connection because {why} (category {category}, cause {cause}).")
 }
 
+// RESEARCHLAB's audio (encoding 2, 22.05 kHz 16-bit mono), proven on hardware; used when a projector sends no record 7
+pub const RESEARCHLAB_AUDIO: AudioFormat = AudioFormat { rate: 22050, bits: 16, channels: 1, rawex: true };
+
+// audio format for this projector, RESEARCHLAB's when it lists none
+pub fn audio_format(caps: &ProjectorCaps) -> AudioFormat {
+    caps.audio_format().unwrap_or(RESEARCHLAB_AUDIO)
+}
+
+// one audio packet: 0xC9 + u32 le length + pcm (PJCON FUN_18024f050)
+pub fn audio_packet(fmt: &AudioFormat, len: usize) -> Vec<u8> {
+    let mut p = aux_header(len as u32);
+    p.resize(5 + len, fmt.silence());
+    p
+}
+
 // say what projector reported, so field logs show why tiles or size differ
 fn log_caps(c: &ProjectorCaps) {
     let (des, aes, ctr) = c.encryption();
@@ -967,6 +1139,14 @@ fn log_caps(c: &ProjectorCaps) {
         c.max_tile,
         c.two_way_keepalive(),
         c.display_keyword(),
+    );
+    logln!(
+        "[+]    Audio record (7): {:?}; audio sent as {:?} (login code 0x{:02x}{}); connect flags 0x{:02x}",
+        c.audio,
+        audio_format(c),
+        audio_format(c).login_code(),
+        if c.audio.is_empty() { ", RESEARCHLAB default" } else { "" },
+        c.connect_flags(true)
     );
     logln!(
         "[+]    Multi-PC record (10): {:?}; login sends mpp version {}",
@@ -1088,14 +1268,6 @@ impl Drop for CallbackCatcher {
     }
 }
 
-// 100ms silent audio on aux (2646 + 1764 zero bytes); call every 100ms
-pub fn send_keepalive(s_aux: &mut TcpStream) -> io::Result<()> {
-    s_aux.write_all(&aux_header(2646))?;
-    s_aux.write_all(&[0u8; 2646])?;
-    s_aux.write_all(&aux_header(1764))?;
-    s_aux.write_all(&[0u8; 1764])?;
-    Ok(())
-}
 
 // send video frame bytes
 pub fn send_frame(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {

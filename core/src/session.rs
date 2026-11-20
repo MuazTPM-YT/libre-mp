@@ -1,6 +1,6 @@
 //! One cast: grab screen, talk to projector, send only changed parts, retry till told stop.
 
-use std::io::{self, Write};
+use std::io;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -211,16 +211,15 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
                 break 'cast format!("Control channel: {e}");
             }
             if last_heartbeat.elapsed() > Duration::from_secs(30) {
-                logln!("[eemp] -> 0x0108 status reply (30 s heartbeat)");
-                let _ = client.s_auth.write_all(&protocol::response_0x0108(my_ip));
+                let _ = client.send_control("0x0108 status reply (30 s heartbeat)", &protocol::response_0x0108(my_ip));
                 last_heartbeat = Instant::now();
             }
             if last_audio.elapsed() > Duration::from_secs(1) {
                 last_audio = Instant::now() - AUDIO_SLICE;
             }
             while last_audio.elapsed() >= AUDIO_SLICE {
-                if let Err(e) = protocol::send_keepalive(&mut client.s_aux) {
-                    break 'cast format!("Keepalive: {e}");
+                if let Err(e) = client.send_audio_slice() {
+                    break 'cast format!("Audio channel: {e}");
                 }
                 last_audio += AUDIO_SLICE;
             }

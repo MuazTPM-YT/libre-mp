@@ -49,14 +49,15 @@ struct Seen {
     keepalives: usize,
 }
 
-// 0x0015 payload: mac, zero head to 26, u16 be length, 2 bytes, one record: type 8, 9 flag bytes
-// (byte 8 bit 0 = two-way keep-alive)
+// 0x0015 payload: mac, zero head to 26, root record (type 0, u16 le length, 1 byte), one child: type 8 with
+// 8 flag bytes (byte 3 bit 0 = two-way keep-alive)
 fn caps_payload(keepalive: bool) -> Vec<u8> {
-    let rec = [8u8, 9, 0, 0, 0, 0, 0, 0, 0, 0, keepalive as u8];
+    let rec = [8u8, 8, 0, 0, 0, keepalive as u8, 0, 0, 0, 0];
     let mut p = MAC.to_vec();
     p.resize(26, 0);
-    p.extend_from_slice(&(rec.len() as u16).to_be_bytes());
-    p.extend_from_slice(&[0, 0]);
+    p.push(0);
+    p.extend_from_slice(&(rec.len() as u16).to_le_bytes());
+    p.push(0);
     p.extend_from_slice(&rec);
     p
 }
@@ -235,7 +236,7 @@ fn fake_projector_session() {
 
     let seen = seen.lock().unwrap();
     assert!(seen.goodbye, "client sends 0x0104 on stop");
-    assert_eq!(seen.keepalives, 0, "no 0x000A unless projector asks");
+    assert_eq!(seen.keepalives, 0, "first 0x000A comes 15 s after login, like iProjection");
     let b = blocks(&seen.video);
     assert_eq!(b[0], (true, 4, 1024 * 768), "first frame whole, with meta");
     let partial: Vec<_> = b[1..].iter().filter(|x| x.2 < 1024 * 768).collect();
@@ -243,7 +244,7 @@ fn fake_projector_session() {
     assert!(partial.iter().all(|x| !x.0 && x.2 <= 2 * 64 * 32), "parts small, no meta: {b:?}");
     drop(seen);
 
-    // projector asks for two-way keep-alive: 0x000A every 5 s while casting
+    // iProjection sends 0x000A 15 s after login whatever the flag says; this projector also reports the flag
     let seen = fake_projector(0, true);
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();

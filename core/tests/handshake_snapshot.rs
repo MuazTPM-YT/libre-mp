@@ -92,7 +92,8 @@ fn registration_response_yields_capabilities() {
     assert_eq!(c.frame, Some((1024, 768)));
     assert_eq!(c.max_tile, Some((624, 416)));
     assert_eq!(c.flags, [0x9f, 0x03, 0xf0, 0xd5, 0, 0, 0, 0]);
-    assert!(!c.two_way_keepalive(), "8-byte flag record has no keep-alive byte");
+    // flag byte 3 (0xd5) bit 0: record 8 data[3] is iProjection's second flag byte (NMANG FUN_180003d60 case 8)
+    assert!(c.two_way_keepalive(), "0xd5 bit 0 = BiDirectionalTCPKeepAlive");
     assert_eq!(c.encryption(), (true, true, false));
     assert!(c.display_keyword());
     // RESEARCHLAB takes every tcp link from the pc (new iProjection path)
@@ -165,14 +166,18 @@ fn capability_records_use_two_byte_length_past_type_8() {
     assert_eq!(ebc.flags, [0x9f, 0x03, 0x00, 0x51, 0, 0, 0, 0]);
 }
 
-// EBC0E9E5 refused version 2 with 0x0103 (category 4, cause 8). iProjection's rules give it version 1 and
-// no delivery/thumbnail bits; everything else stays as for RESEARCHLAB
+// EBC0E9E5 refused version 2 with 0x0103 (category 4, cause 8). iProjection's rules give it version 1, no
+// delivery/thumbnail bits, connect flags 0x03 (no PicConAuth) and audio 0x0c (encoding 1: 22.05 kHz 8-bit mono)
 #[test]
 fn login_follows_projector_multi_pc_record() {
     let ebc = auth_payload(MY_IP, PROJ_IP, &MAC, b"EBC0E9E5", None, &ProjectorCaps::parse(&unhex(EBC_CAPS)));
     let rl = auth_payload(MY_IP, PROJ_IP, &MAC, b"EBC0E9E5", None, &researchlab_caps());
     assert_eq!(ebc.len(), 264);
-    assert_eq!(ebc[..236], rl[..236], "only the 0x0D value and 0x26 values differ");
+    // eemp header is 20 bytes, so login byte n sits at 20 + n
+    assert_eq!((rl[43], rl[64], rl[65]), (0x0b, 1, 0x0e), "RESEARCHLAB: flags, audio on, audio format");
+    assert_eq!((ebc[43], ebc[64], ebc[65]), (0x03, 1, 0x0c), "EBC0E9E5: flags, audio on, audio format");
+    let differs: Vec<usize> = (0..236).filter(|&i| ebc[i] != rl[i]).collect();
+    assert_eq!(differs, [43, 65], "nothing else in the header or items moves");
     assert_eq!(&ebc[236..248], &unhex("0d0000000400000001000000")[..], "mpp version = record 10 max version");
     assert_eq!(&ebc[248..], &unhex("26000000080000000000000000000000")[..], "deliver and thumbnail bits are 0");
 }
@@ -194,4 +199,46 @@ fn reject_reasons_match_iprojection() {
     assert!(reject_reason(4, 8).contains("protocol version"));
     assert!(reject_reason(4, 3).contains("Keyword"));
     assert!(reject_reason(9, 9).contains("category 9, cause 9"));
+}
+
+// audio record 7 and iProjection's format choice: encoding 2 (rawex) wins, else encoding 1
+#[test]
+fn audio_format_follows_record_7() {
+    use libremp_core::protocol::{audio_packet, AudioFormat};
+    let rl = researchlab_caps();
+    assert_eq!(rl.audio, [(1, 0x0c), (2, 0x2d)]);
+    let a = rl.audio_format().unwrap();
+    assert_eq!(a, AudioFormat { rate: 22050, bits: 16, channels: 1, rawex: true });
+    assert_eq!((a.login_code(), a.bytes_per_sec(), a.silence()), (0x0e, 44100, 0));
+    // windows' packet sizes come out exactly
+    assert_eq!([a.bytes_for_ms(165), a.bytes_for_ms(60), a.bytes_for_ms(40)], [7276, 2646, 1764]);
+
+    let ebc = ProjectorCaps::parse(&unhex(EBC_CAPS));
+    assert_eq!(ebc.audio, [(1, 0x0c)]);
+    let e = ebc.audio_format().unwrap();
+    assert_eq!(e, AudioFormat { rate: 22050, bits: 8, channels: 1, rawex: false });
+    assert_eq!((e.login_code(), e.bytes_per_sec(), e.silence()), (0x0c, 22050, 0x80));
+    assert_eq!([e.bytes_for_ms(165), e.bytes_for_ms(60), e.bytes_for_ms(40)], [3638, 1323, 882]);
+    let pkt = audio_packet(&e, 882);
+    assert_eq!(pkt[..5], [0xc9, 0x72, 0x03, 0, 0]);
+    assert!(pkt.len() == 887 && pkt[5..].iter().all(|&b| b == 0x80), "8-bit pcm silence is 0x80");
+
+    // other parameters: encoding 1 rate table, bit 1 = 16-bit, bit 0 = stereo; rawex bits 6/5/3/1
+    let fmt = |audio: Vec<(u8, u8)>| ProjectorCaps { audio, ..Default::default() }.audio_format().unwrap();
+    assert_eq!(fmt(vec![(1, 0x1f)]), AudioFormat { rate: 48000, bits: 16, channels: 2, rawex: false });
+    assert_eq!(fmt(vec![(1, 0x1f)]).login_code(), 0x1f);
+    assert_eq!(fmt(vec![(1, 0x14)]).rate, 32000);
+    assert_eq!(fmt(vec![(1, 0x14)]).login_code(), 0x0c, "32 kHz is not in iProjection's code list");
+    assert_eq!(fmt(vec![(1, 0x0c), (2, 0x4a)]), AudioFormat { rate: 44100, bits: 16, channels: 2, rawex: true });
+    assert_eq!(fmt(vec![(2, 0x00)]).login_code(), 0x00, "rawex 11 kHz 8-bit mono");
+    assert_eq!(ProjectorCaps::default().audio_format(), None);
+}
+
+// login byte 23: pause/resume (record 8 byte 0 bit 2), audio, PicConAuth (byte 3 bit 7)
+#[test]
+fn connect_flags_follow_record_8() {
+    assert_eq!(researchlab_caps().connect_flags(true), 0x0b);
+    assert_eq!(ProjectorCaps::parse(&unhex(EBC_CAPS)).connect_flags(true), 0x03);
+    assert_eq!(ProjectorCaps::parse(&unhex(EBC_CAPS)).connect_flags(false), 0x01);
+    assert_eq!(ProjectorCaps::default().connect_flags(true), 0x0b, "no record 8: RESEARCHLAB's value");
 }
