@@ -222,6 +222,34 @@ Decompiled with REA 6.8.0 + Ghidra 12.1.4 (`EMP_PJCON.dll`, `EMP_NMANG.dll`), ch
    u32 item count, then items: user block (`0x38` = size without its own field), projector list (tag 4), `0x0F`,
    `0x0D`, `0x26`. LibreMP now builds these from the projector's record 10; RESEARCHLAB's bytes are unchanged.
 
+## 3d. Everything else the login and session depend on (checked 2026-11-20)
+
+Same tools as §3c. Compared item by item with what iProjection would send to EBC0E9E5.
+
+1. **Record 8 layout** — Observed (`FUN_180003d60` case 8, logger `FUN_18000ac80`). Data bytes 0, 1, 2 are flag bytes
+   at `+0x18..0x1a`; **data byte 3 is the fourth flag byte** (`+0x20`): bit 0 BiDirectionalTCPKeepAlive, 1 RectScanlined,
+   2 InteractivePenPositionCorrection, 3 ScreenType, 4 MPPInterruptConnectionToNP, 5 YConnectionExceptPanelSize,
+   6 QRConnect, 7 PicConAuth. Bytes 4–5 are MaxRectDataSize. Byte 0 bit 1 DynamicResolutionChange, bit 4 RectWithHeader,
+   bit 6 RequiredSeparatedUpdateRectCommand; byte 2 bit 1 ExProtocol, bit 2 SPRemote, bit 5 NotSupportNP.
+   Earlier notes placed the keep-alive and QR flags in a "byte 8"; that was wrong.
+2. **Login header** — Observed (`CEasyCommand::MakeReqConnect` `FUN_18021c210` fed by `SendEconConnect`). Payload byte 4
+   connect type, 13 subnet mask, 17 gateway, 21 = 2, 22 timeout ÷ 1000 (15), **23 connect flags** (1 pause/resume,
+   2 audio, 8 PicConAuth), 24/26 width/height, 28.. pixel format, **44 audio on, 45 audio format**.
+3. **Audio format** — Observed. Record 7 = 2 bytes, then (encoding, parameter) pairs; encoding 0 skipped
+   (`FUN_18000b290`, `FUN_18000b4c0`). If encoding 2 is listed: rate 44.1/22.05/11.025 kHz from parameter bits 6/5,
+   16-bit if bit 3, stereo if bit 1 (`FUN_1801fa2a0..fa3c0`). Else encoding 1: rate from parameter bits 2–4 through the
+   table 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000 (jump table at `0x18026ec74`), 16-bit if bit 1, stereo if
+   bit 0 (`FUN_18026ebd0/eca0/ed20`). Byte 45 = rate code | 2 for 16-bit | 1 for stereo. The output format is
+   `WAVE_FORMAT_PCM` (`CAudioControllerWin::StartCapture` "AUDIO_PROJECTOR"), converted with ACM, so 8-bit is unsigned.
+   Packets: `0xC9` + `u32` length + data (`FUN_18024f050`). The audio channel is opened only when audio is on
+   (`CEconProjectionClientNetwork::StartPCon`, `CProjector+0x800`).
+4. **Keep-alive** — Observed. NSC10 clients run mode 2 (`+0xb4 = 2`, `FUN_18026d080`); `CKeepAlive::StartKeepAlive`
+   (`FUN_180227930`) uses 5 s only when the controller's app type is 3 or 4 (`FUN_180012e60`, init struct offset `0x20`),
+   which iProjection's main app never passes, so 15 s. The first send waits one interval
+   (`UpdateSendPJKeepAliveTime(1)` at start); later sends of other commands reset it (`FUN_180229d40`, `FUN_180228200`).
+5. **Not traced** — the `0x0108` status reply (built in `CProjectorManagerNSC10::AnalysisUserList`), login bytes 5–12
+   (copied from RESEARCHLAB), and the 30 s unsolicited `0x0108` LibreMP sends.
+
 ## 4. Still unknown
 
 - **Projector Keyword placement.** Not yet found in the code. LibreMP's placement (16 bytes after
