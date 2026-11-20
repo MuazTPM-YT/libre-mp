@@ -2,7 +2,8 @@
 
 use std::net::Ipv4Addr;
 use libremp_core::protocol::{
-    auth_payload, parse_registration_response, registration_payload, response_0x0108,
+    auth_payload, parse_registration_response, registration_payload, reject_reason, response_0x0108, MultiPc,
+    ProjectorCaps,
 };
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -29,6 +30,14 @@ const WIN_0108: &str = "45454d5030313030c0a8580208010000480100000001000000000000
 
 const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 
+/// EBC0E9E5 (older projector) -> LibreMP, cmd 0x0015 payload from a field log, real mac swapped for fake.
+const EBC_CAPS: &str = "020000000001000000000000000000000000000000000000000000ac000001040b000000020650423030000003060004000300000406020000040003055807090800000010001000200020009002a00100000000070b0800000008000800100010007002a00100000000070d0800000008000800100010009002a0010000000000000800000008000800100010009002a00100000000070a0100010c00000000000008089f030051000000000a0a00030101320401000000000b0100000d0a000104401f000000000000";
+
+// RESEARCHLAB's capabilities, as the login needs them
+fn researchlab_caps() -> ProjectorCaps {
+    parse_registration_response(&unhex(WIN_REGISTRATION_RESP)).caps
+}
+
 #[test]
 fn registration_matches_windows_byte_for_byte() {
     assert_eq!(registration_payload(MY_IP), unhex(WIN_REGISTRATION));
@@ -43,13 +52,13 @@ fn registration_response_yields_projector_name_and_mac() {
 
 #[test]
 fn auth_matches_windows_byte_for_byte() {
-    assert_eq!(auth_payload(MY_IP, PROJ_IP, &MAC, b"RESEARCHLAB", None), unhex(WIN_AUTH));
+    assert_eq!(auth_payload(MY_IP, PROJ_IP, &MAC, b"RESEARCHLAB", None, &researchlab_caps()), unhex(WIN_AUTH));
 }
 
 #[test]
 fn auth_tag_0x0b_does_not_depend_on_name_length() {
     // 0x0B at byte 142 is tlv tag, not name length (len RESEARCHLAB = 11 hid it)
-    let p = auth_payload(MY_IP, PROJ_IP, &MAC, b"EBC0E9E5", None);
+    let p = auth_payload(MY_IP, PROJ_IP, &MAC, b"EBC0E9E5", None, &researchlab_caps());
     assert_eq!(p.len(), 264);
     assert_eq!(&p[142..146], &[0x0b, 0, 0, 0]);
     assert_eq!(&p[192..200], b"EBC0E9E5");
@@ -58,8 +67,8 @@ fn auth_tag_0x0b_does_not_depend_on_name_length() {
 
 #[test]
 fn keyword_only_fills_the_field_after_the_mac() {
-    let plain = auth_payload(MY_IP, PROJ_IP, &MAC, b"RESEARCHLAB", None);
-    let keyed = auth_payload(MY_IP, PROJ_IP, &MAC, b"RESEARCHLAB", Some("2270"));
+    let plain = auth_payload(MY_IP, PROJ_IP, &MAC, b"RESEARCHLAB", None, &researchlab_caps());
+    let keyed = auth_payload(MY_IP, PROJ_IP, &MAC, b"RESEARCHLAB", Some("2270"), &researchlab_caps());
     assert_eq!(plain.len(), keyed.len());
     assert_eq!(&keyed[74..78], b"2270");
     assert!(keyed[78..90].iter().all(|&b| b == 0), "keyword field stays zero-padded");
@@ -140,4 +149,49 @@ fn eemp_buffer_skips_bogus_length() {
     let got = buf.take();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].0, 0x0002);
+}
+
+// capability records framed like iProjection: types 1..=8 u8 length, others u16; both projectors parse to the end
+#[test]
+fn capability_records_use_two_byte_length_past_type_8() {
+    let rl = researchlab_caps();
+    assert_eq!(rl.multi_pc, Some(MultiPc { flags: 0x2f, max_version: 2, min_version: 2, max_users: 0x32, max_displays: 4 }));
+    let ebc = ProjectorCaps::parse(&unhex(EBC_CAPS));
+    let types: Vec<u8> = ProjectorCaps::records(&unhex(EBC_CAPS)).iter().map(|r| r.0).collect();
+    assert_eq!(types, [1, 2, 3, 4, 5, 7, 8, 10, 11, 13]);
+    assert_eq!(ebc.multi_pc, Some(MultiPc { flags: 0x03, max_version: 1, min_version: 1, max_users: 0x32, max_displays: 4 }));
+    assert_eq!(ebc.frame, Some((1024, 768)));
+    assert_eq!(ebc.max_tile, Some((624, 416)));
+    assert_eq!(ebc.flags, [0x9f, 0x03, 0x00, 0x51, 0, 0, 0, 0]);
+}
+
+// EBC0E9E5 refused version 2 with 0x0103 (category 4, cause 8). iProjection's rules give it version 1 and
+// no delivery/thumbnail bits; everything else stays as for RESEARCHLAB
+#[test]
+fn login_follows_projector_multi_pc_record() {
+    let ebc = auth_payload(MY_IP, PROJ_IP, &MAC, b"EBC0E9E5", None, &ProjectorCaps::parse(&unhex(EBC_CAPS)));
+    let rl = auth_payload(MY_IP, PROJ_IP, &MAC, b"EBC0E9E5", None, &researchlab_caps());
+    assert_eq!(ebc.len(), 264);
+    assert_eq!(ebc[..236], rl[..236], "only the 0x0D value and 0x26 values differ");
+    assert_eq!(&ebc[236..248], &unhex("0d0000000400000001000000")[..], "mpp version = record 10 max version");
+    assert_eq!(&ebc[248..], &unhex("26000000080000000000000000000000")[..], "deliver and thumbnail bits are 0");
+}
+
+// no moderator bit (or no record 10): iProjection leaves 0x0D out, so the count and lengths shrink
+#[test]
+fn login_without_moderator_bit_drops_version_field() {
+    let caps = ProjectorCaps { multi_pc: Some(MultiPc { flags: 0x01, max_version: 5, ..Default::default() }), ..Default::default() };
+    let p = auth_payload(MY_IP, PROJ_IP, &MAC, b"X", None, &caps);
+    assert_eq!(p.len(), 252);
+    assert_eq!(&p[16..20], &232u32.to_le_bytes(), "eemp length");
+    assert_eq!(&p[94..102], &[154, 0, 0, 0, 4, 0, 0, 0], "list length and item count");
+    assert!(!p.windows(8).any(|w| w == [0x0d, 0, 0, 0, 4, 0, 0, 0]));
+}
+
+// 0x0103 reasons come from iProjection's table; version mismatch is cause 8
+#[test]
+fn reject_reasons_match_iprojection() {
+    assert!(reject_reason(4, 8).contains("protocol version"));
+    assert!(reject_reason(4, 3).contains("Keyword"));
+    assert!(reject_reason(9, 9).contains("category 9, cause 9"));
 }

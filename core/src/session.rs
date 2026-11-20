@@ -119,9 +119,7 @@ pub fn run_with(
                     logln!("[-] Connection refused: {e}");
                     return Err(CastError {
                         kind: FailKind::Rejected,
-                        message: "The projector refused the connection. If it shows a 4-digit keyword, enter it. \
-                                  Another device may also be presenting."
-                            .into(),
+                        message: e.to_string(),
                     });
                 }
                 Err(e) => {

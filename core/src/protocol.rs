@@ -27,6 +27,8 @@ const CMD_REGISTER: u32 = 0x0002;
 const CMD_REGISTER_INFO: u32 = 0x0003;
 const CMD_REGISTER_MAC: u32 = 0x0015;
 const CMD_AUTH_OK: u32 = 0x0102;
+// login refused, payload u32 0, u32 category, u32 cause (iProjection e_cmd_reject_start_session)
+const CMD_AUTH_REJECT: u32 = 0x0103;
 const CMD_DISCONNECT: u32 = 0x0104;
 const CMD_DISCONNECT_OK: u32 = 0x0105;
 const CMD_STATUS_QUERY: u32 = 0x010E;
@@ -228,8 +230,10 @@ fn cmd_name(cmd: u32) -> &'static str {
         CMD_REGISTER_MAC => "capabilities",
         CMD_STREAM_GO => "stream go",
         CMD_KEEPALIVE => "keep-alive",
+        1 => "udp search",
         0x0101 => "login",
         CMD_AUTH_OK => "login reply",
+        CMD_AUTH_REJECT => "login refused",
         CMD_DISCONNECT => "goodbye",
         CMD_DISCONNECT_OK => "goodbye reply",
         0x0108 => "status reply",
@@ -407,10 +411,23 @@ pub struct ProjectorCaps {
     pub max_tile: Option<(u16, u16)>,
     // function flag bytes (record 8)
     pub flags: Vec<u8>,
+    // multi-pc projection record (10): sets the version field of the login
+    pub multi_pc: Option<MultiPc>,
+}
+
+// capability record 10 (iProjection's CapMultiPC): flags, then version range and limits
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MultiPc {
+    // bit 0 supported, 1 moderator, 2 deliver, 3 thumbnail, 4 fcn, 5 pin code
+    pub flags: u8,
+    pub max_version: u8,
+    pub min_version: u8,
+    pub max_users: u8,
+    pub max_displays: u8,
 }
 
 impl ProjectorCaps {
-    // 0x0015 payload: 26-byte head, u16 be length, 2 bytes, then u8 type + u8 len records
+    // 0x0015 payload: 26-byte head, then the capability tree (see records)
     pub fn parse(p: &[u8]) -> Self {
         let mut caps = Self::default();
         for (kind, data) in Self::records(p) {
@@ -424,25 +441,39 @@ impl ProjectorCaps {
                     })
                 }
                 8 => caps.flags = data.to_vec(),
+                10 if data.len() >= 5 => {
+                    caps.multi_pc = Some(MultiPc {
+                        flags: data[0],
+                        max_version: data[1],
+                        min_version: data[2],
+                        max_users: data[3],
+                        max_displays: data[4],
+                    })
+                }
                 _ => {}
             }
         }
         caps
     }
 
-    // raw (type, data) records of a 0x0015 payload: 26-byte head, u16 be length, 2 bytes, then u8 type + u8 len
+    // raw (type, data) records of a 0x0015 payload, framed like iProjection (EMP_NMANG FUN_180003d60):
+    // root record at 26 = type 0, u16 le length, 1 byte, then children. types 1..=8 have a u8 length,
+    // every other type a u16 le length
     pub fn records(p: &[u8]) -> Vec<(u8, &[u8])> {
         let mut out = Vec::new();
-        let Some(len) = p.get(26..28).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize) else { return out };
-        let mut rec = p.get(30..p.len().min(30 + len)).unwrap_or_default();
-        // ponytail: stop at type 0; tail after record 10 not understood yet
-        while let [kind, n, rest @ ..] = rec {
-            let n = *n as usize;
-            if *kind == 0 || n > rest.len() {
+        let Some([0, lo, hi, _]) = p.get(26..30) else { return out };
+        let mut rec = p.get(30..p.len().min(30 + u16::from_le_bytes([*lo, *hi]) as usize)).unwrap_or_default();
+        loop {
+            let (kind, n, rest) = match rec {
+                [k @ 1..=8, n, rest @ ..] => (*k, *n as usize, rest),
+                [k, lo, hi, rest @ ..] => (*k, u16::from_le_bytes([*lo, *hi]) as usize, rest),
+                _ => break,
+            };
+            if n > rest.len() {
                 break;
             }
             let (data, next) = rest.split_at(n);
-            out.push((*kind, data));
+            out.push((kind, data));
             rec = next;
         }
         out
@@ -528,18 +559,53 @@ pub fn parse_registration_response(data: &[u8]) -> ProjectorIdentity {
     id
 }
 
-// login (0x0101), byte-same as windows w/o keyword. ponytail: keyword spot from rhino pin tool, untested on keyword hardware
+// login (0x0101), byte-same as windows w/o keyword for RESEARCHLAB. ponytail: keyword spot from rhino pin tool,
+// untested on keyword hardware. fields 0x0F/0x0D/0x26 follow the projector's record 10 like iProjection
+// (CEconProjectionClientNSC10::SendEconConnect); a wrong 0x0D gets 0x0103 "mpp version" back
 pub fn auth_payload(
     my_ip: Ipv4Addr,
     proj_ip: Ipv4Addr,
     mac: &[u8; 6],
     name: &[u8],
     keyword: Option<&str>,
+    caps: &ProjectorCaps,
 ) -> Vec<u8> {
     let my = my_ip.octets();
     let proj = proj_ip.octets();
+    let tlv = |tag: u32, vals: &[u32]| -> Vec<u8> {
+        let mut t = tag.to_le_bytes().to_vec();
+        t.extend_from_slice(&(vals.len() as u32 * 4).to_le_bytes());
+        vals.iter().for_each(|v| t.extend_from_slice(&v.to_le_bytes()));
+        t
+    };
 
-    let mut p = eemp_header(my_ip, 0x0101, 244);
+    // items: user block (ip, 0x0C=0, 0x01="PC", 0x0B=0, 0x1C empty; 0x0B is a fixed tag, not a length),
+    // projector list (one entry: mac, ip, name), max users, mpp version, delivery flags
+    let mut items: Vec<Vec<u8>> = Vec::new();
+    let mut user = hex::decode("380000000200000004000000").unwrap();
+    user.extend_from_slice(&my);
+    user.extend_from_slice(&hex::decode("0c0000000400000000000000010000000400000050004300").unwrap());
+    user.extend_from_slice(&hex::decode("0b00000004000000000000001c00000000000000").unwrap());
+    items.push(user);
+    let mut list = hex::decode("040000003600000001000000030000002a000000").unwrap();
+    list.extend_from_slice(mac);
+    list.extend_from_slice(&proj);
+    let mut name_buf = [0u8; 32];
+    let n = name.len().min(32);
+    name_buf[..n].copy_from_slice(&name[..n]);
+    list.extend_from_slice(&name_buf);
+    items.push(list);
+    let multi = caps.multi_pc.unwrap_or_default();
+    // ponytail: 50 = RESEARCHLAB's value when a projector sends no record 10; iProjection always has one
+    items.push(tlv(0x0f, &[caps.multi_pc.map_or(0x32, |m| m.max_users as u32)]));
+    if multi.flags & 2 != 0 {
+        items.push(tlv(0x0d, &[multi.max_version.min(3) as u32]));
+    }
+    let bit = |b: u8| if multi.flags >> b & 1 == 1 { 0x1000 } else { 0 };
+    items.push(tlv(0x26, &[bit(2), bit(3)]));
+
+    let body: usize = items.iter().map(Vec::len).sum();
+    let mut p = eemp_header(my_ip, 0x0101, (74 + 8 + body) as u32);
     p.extend_from_slice(
         &hex::decode("0101000000380f000000000000ffffff0000000000020f0b0004000320200001ff00ff00ff00000810000000010e0000").unwrap(),
     );
@@ -552,23 +618,10 @@ pub fn auth_payload(
     }
     p.extend_from_slice(&keyword_field);
     p.extend_from_slice(&proj);
-    p.extend_from_slice(&hex::decode("a600000005000000380000000200000004000000").unwrap());
-    p.extend_from_slice(&my);
-    // TLVs: 0x0C=0, 0x01="PC", 0x0B=0, 0x1C=(empty). 0x0B is a fixed tag, not a length.
-    p.extend_from_slice(&hex::decode("0c0000000400000000000000010000000400000050004300").unwrap());
-    p.extend_from_slice(&hex::decode("0b0000000400000000000000").unwrap());
-    p.extend_from_slice(
-        &hex::decode("1c00000000000000040000003600000001000000030000002a000000").unwrap(),
-    );
-    p.extend_from_slice(mac);
-    p.extend_from_slice(&proj);
-    let mut name_buf = [0u8; 32];
-    let n = name.len().min(32);
-    name_buf[..n].copy_from_slice(&name[..n]);
-    p.extend_from_slice(&name_buf);
-    p.extend_from_slice(
-        &hex::decode("0f00000004000000320000000d000000040000000200000026000000080000000010000000100000").unwrap(),
-    );
+    // list length counts the item count and the items, not itself
+    p.extend_from_slice(&((4 + body) as u32).to_le_bytes());
+    p.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    items.iter().for_each(|i| p.extend_from_slice(i));
     p
 }
 
@@ -735,11 +788,11 @@ impl EpsonClient {
         logln!("[*]    Authenticating...");
         let mut s_auth = open(proj_ip, PORT_CONTROL)?;
         let mut ctl = EempBuf::default();
-        let login = auth_payload(my_ip, proj_ip, &mac, &name, keyword);
+        let login = auth_payload(my_ip, proj_ip, &mac, &name, keyword, &id.caps);
         match keyword {
             // log shows keyword field as zeros; real keyword never written down
             Some(k) => {
-                let shown = auth_payload(my_ip, proj_ip, &mac, &name, None);
+                let shown = auth_payload(my_ip, proj_ip, &mac, &name, None, &id.caps);
                 logln!("[eemp] -> 0x0101 login with keyword ({} chars, redacted), {} bytes: {}", k.len(), login.len(), crate::log::hex(&shown));
                 s_auth.write_all(&login)?;
             }
@@ -758,8 +811,15 @@ impl EpsonClient {
             if *cmd == CMD_AUTH_OK && p.len() > 30 && p[30] != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "projector refused the connection (wrong or missing Projector Keyword, or another device is presenting)",
+                    "The projector refused the connection. If it shows a 4-digit keyword, enter it. \
+                     Another device may also be presenting.",
                 ));
+            }
+            if *cmd == CMD_AUTH_REJECT {
+                let word = |at: usize| p.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+                let (category, cause) = (word(4), word(8));
+                logln!("[-]    Login refused (0x0103): category {category}, cause {cause}");
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, reject_reason(category, cause)));
             }
         }
 
@@ -882,6 +942,22 @@ impl EpsonClient {
     }
 }
 
+// words for a 0x0103 refusal; category/cause table from iProjection (PJCON FUN_1802342d0 + EMP_MPP ErrorCode)
+pub fn reject_reason(category: u32, cause: u32) -> String {
+    let why = match (category, cause) {
+        (4, 1) => "too many computers are already connected to it",
+        (4, 2) => "it is mirroring another device",
+        (4, 3) => "the Projector Keyword is wrong or missing. If it shows a 4-digit keyword, enter it",
+        (4, 4) => "another user is connected",
+        (4, 5 | 6) => "its current projection mode does not allow this connection",
+        (4, 7) => "a computer with the same user ID is already connected",
+        (4, 8) => "it does not accept the protocol version LibreMP offered",
+        (3, _) => "it needs a newer version of the app",
+        _ => "of an error on its side",
+    };
+    format!("The projector refused the connection because {why} (category {category}, cause {cause}).")
+}
+
 // say what projector reported, so field logs show why tiles or size differ
 fn log_caps(c: &ProjectorCaps) {
     let (des, aes, ctr) = c.encryption();
@@ -891,6 +967,11 @@ fn log_caps(c: &ProjectorCaps) {
         c.max_tile,
         c.two_way_keepalive(),
         c.display_keyword(),
+    );
+    logln!(
+        "[+]    Multi-PC record (10): {:?}; login sends mpp version {}",
+        c.multi_pc,
+        c.multi_pc.filter(|m| m.flags & 2 != 0).map_or("none".into(), |m| m.max_version.min(3).to_string())
     );
     if c.frame.is_some_and(|f| f != (crate::STREAM_W as u16, crate::STREAM_H as u16)) {
         logln!(
