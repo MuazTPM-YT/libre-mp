@@ -261,6 +261,14 @@ pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
     let t = std::time::Instant::now();
     let mut out = attempt()?;
     log_join(ssid, password, &out, t);
+    // network list too old (projector just turned on): rescan, wait for it, try once more
+    if !out.status.success() && text(&out).contains("No network with SSID") {
+        logln!("[wifi] {ssid:?} not in NetworkManager's list yet; rescanning and retrying once");
+        let _ = nmcli(&["-t", "-f", "SSID", "device", "wifi", "list", "--rescan", "yes"]);
+        let t = std::time::Instant::now();
+        out = attempt()?;
+        log_join(ssid, password, &out, t);
+    }
     if !out.status.success() && text(&out).contains("key-mgmt") {
         logln!("[wifi] stale saved profile for {ssid:?} without key; deleting it once and retrying");
         let _ = nmcli(&["connection", "delete", "id", ssid]);
