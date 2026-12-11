@@ -177,6 +177,7 @@ Flags:
 - `--keyword <digits>` — the projector's 4-digit Projector Keyword, if it shows one.
 - `--give-up-after <n>` — exit with status 2 after `n` failed connection attempts in a row.
 - `--full-frames` — send the whole picture every frame instead of only the changed parts.
+- `--easymp-v1` — first-generation EasyMP projectors (tested on Epson EB-536Wi): different login value, audio format and picture placement. Same as `LIBREMP_EASYMP_V1=1`.
 
 Exit status: `0` stopped by you (Ctrl+C), `2` projector unreachable or refused, `3` screen capture failed.
 
