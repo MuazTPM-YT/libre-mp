@@ -34,6 +34,8 @@ pub struct CastOptions {
     pub keyword: Option<String>,
     pub give_up_after: Option<u32>,
     pub full_frames_only: bool,
+    // first-generation EasyMP projectors (EB-536Wi), see protocol::easymp_v1
+    pub easymp_v1: bool,
 }
 
 // cast progress, told to ui
@@ -92,6 +94,7 @@ pub fn run_with(
     on_event: &mut dyn FnMut(CastEvent),
 ) -> Result<(), CastError> {
     let full_only = opts.full_frames_only || std::env::var_os("LIBREMP_FULL_FRAMES").is_some_and(|v| v == "1");
+    protocol::set_easymp_v1(opts.easymp_v1 || std::env::var_os("LIBREMP_EASYMP_V1").is_some_and(|v| v == "1"));
     let mut failures = 0u32;
     while running.load(Ordering::Relaxed) {
         on_event(CastEvent::Connecting { attempt: failures + 1 });

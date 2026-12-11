@@ -15,6 +15,24 @@ use std::process::Command;
 
 use crate::hex;
 
+// ─── easymp v1 mode ─────────────────────────────────────────────────────────
+
+// older projectors from the first EasyMP Network Projection generation (seen on EB-536Wi, ~2014).
+// windows easymp talks to them a bit differently (checked against a pcap of the windows client):
+// login TLV 0x0D = 1 (2 gets 0x0103 reject), no 36-byte init on the 3621 channels, audio = 8-bit
+// unsigned mono 22050 Hz (silence 0x80) in ~1323-byte chunks, meta block with the 1280x800 panel
+// and a 4:3 box, and the whole 1024x768 frame is visible with square pixels.
+// process-wide, because capture (fit_rect) needs it too; set from CastOptions::easymp_v1
+static EASYMP_V1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_easymp_v1(on: bool) {
+    EASYMP_V1.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn easymp_v1() -> bool {
+    EASYMP_V1.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 // epson simple ap address, tried last
 const DEFAULT_PROJECTOR_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 88, 1);
 const PORT_CONTROL: u16 = 3620;
@@ -368,9 +386,11 @@ pub fn auth_payload(
     let n = name.len().min(32);
     name_buf[..n].copy_from_slice(&name[..n]);
     p.extend_from_slice(&name_buf);
-    p.extend_from_slice(
-        &hex::decode("0f00000004000000320000000d000000040000000200000026000000080000000010000000100000").unwrap(),
-    );
+    let mut tail = hex::decode("0f00000004000000320000000d000000040000000200000026000000080000000010000000100000").unwrap();
+    if easymp_v1() {
+        tail[20] = 1; // TLV 0x0D: easymp v1 projectors reject 2 with 0x0103
+    }
+    p.extend_from_slice(&tail);
     p
 }
 
@@ -558,11 +578,17 @@ impl EpsonClient {
         // ── 4. Open video channels ───────────────────────────────────────
         eprintln!("[*] 2. Opening video channels on port {PORT_VIDEO}...");
         std::thread::sleep(Duration::from_millis(300));
+        // easymp v1: windows sends no channel init, projector tells channels apart by first bytes (EPRD / 0xC9)
+        let v1 = easymp_v1();
         let mut s_video = open(proj_ip, PORT_VIDEO)?;
-        s_video.write_all(&video_init(my_ip, 0))?;
+        if !v1 {
+            s_video.write_all(&video_init(my_ip, 0))?;
+        }
         eprintln!("[+]    Video channel OPEN (byte28=0x00)");
         let mut s_aux = open(proj_ip, PORT_VIDEO)?;
-        s_aux.write_all(&video_init(my_ip, 1))?;
+        if !v1 {
+            s_aux.write_all(&video_init(my_ip, 1))?;
+        }
         eprintln!("[+]    Aux channel OPEN (byte28=0x01)");
 
         // ── 5. Wait for 0x0016 ───────────────────────────────────────────
@@ -582,9 +608,10 @@ impl EpsonClient {
 
         // ── 6. Warmup buffers ────────────────────────────────────────────
         eprintln!("[*] 4. Sending warmup buffers...");
-        for size in [7276u32, 2646, 1764] {
+        let (sizes, silence): (&[u32], u8) = if v1 { (&[1323], 0x80) } else { (&[7276, 2646, 1764], 0) };
+        for &size in sizes {
             s_aux.write_all(&aux_header(size))?;
-            s_aux.write_all(&vec![0u8; size as usize])?;
+            s_aux.write_all(&vec![silence; size as usize])?;
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -669,6 +696,14 @@ fn log_caps(c: &ProjectorCaps) {
 
 // 100ms silent audio on aux (2646 + 1764 zero bytes); call every 100ms
 pub fn send_keepalive(s_aux: &mut TcpStream) -> io::Result<()> {
+    if easymp_v1() {
+        // 8-bit unsigned mono 22050 Hz: 100 ms = 2205 bytes of 0x80, in windows-sized chunks
+        for size in [1323u32, 882] {
+            s_aux.write_all(&aux_header(size))?;
+            s_aux.write_all(&vec![0x80u8; size as usize])?;
+        }
+        return Ok(());
+    }
     s_aux.write_all(&aux_header(2646))?;
     s_aux.write_all(&[0u8; 2646])?;
     s_aux.write_all(&aux_header(1764))?;
@@ -691,6 +726,17 @@ const META_DISPLAY_CONFIG: [u8; 46] = [
     0xff, 0x00, 0x10, 0x08, 0x00, 0x00, 0x00, 0x00,
     0x06, 0x40, 0x03, 0x84, 0x00, 0x00, 0x00, 0x60,
     0x04, 0x00, 0x02, 0x40, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+// easymp v1 (EB-536Wi windows capture: panel 1280x800, pc 1600x1200, box (106, 0, 1066, 800));
+// here pc = 1024x768, the stream frame, same 4:3 box
+const META_DISPLAY_CONFIG_V1: [u8; 46] = [
+    0xcc, 0x00, 0x00, 0x00, 0x05, 0x00, 0x03, 0x20,
+    0x20, 0x20, 0x00, 0x01, 0xff, 0x00, 0xff, 0x00,
+    0xff, 0x00, 0x10, 0x08, 0x00, 0x00, 0x00, 0x00,
+    0x04, 0x00, 0x03, 0x00, 0x00, 0x6a, 0x00, 0x00,
+    0x04, 0x2a, 0x03, 0x20, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
@@ -718,8 +764,9 @@ pub fn build_video_frame(my_ip: Ipv4Addr, tiles: &[VideoTile], with_meta: bool) 
         buf.extend_from_slice(b"EPRD0600");
         buf.extend_from_slice(&ip);
         buf.extend_from_slice(&0u32.to_le_bytes()); // msg_id
-        buf.extend_from_slice(&(META_DISPLAY_CONFIG.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&META_DISPLAY_CONFIG);
+        let meta = if easymp_v1() { &META_DISPLAY_CONFIG_V1 } else { &META_DISPLAY_CONFIG };
+        buf.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        buf.extend_from_slice(meta);
     }
 
     // payload: tile count + per tile 16-byte descriptor + jpeg

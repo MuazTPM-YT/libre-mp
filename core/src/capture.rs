@@ -342,8 +342,13 @@ const PIXEL_ASPECT: (u64, u64) = (4, 3);
 // where sw x sh screen sits in stream frame so it looks right on the wall: inside visible part, centered, even edges.
 // 16:9 screen fills all of it (stretched in frame, undone by projector)
 pub fn fit_rect(sw: u32, sh: u32) -> (u32, u32, u32, u32) {
-    let (vx, vy, vw, vh) = VISIBLE;
-    let (pn, pd) = PIXEL_ASPECT;
+    fit_rect_for(sw, sh, crate::protocol::easymp_v1())
+}
+
+// easymp v1 (EB-536Wi): the meta box tells the projector where the 4:3 picture is, whole frame visible, square pixels
+fn fit_rect_for(sw: u32, sh: u32, easymp_v1: bool) -> (u32, u32, u32, u32) {
+    let (vx, vy, vw, vh) = if easymp_v1 { (0, 0, STREAM_W, STREAM_H) } else { VISIBLE };
+    let (pn, pd) = if easymp_v1 { (1, 1) } else { PIXEL_ASPECT };
     let (sw, sh, fw, fh) = (sw.max(1) as u64, sh.max(1) as u64, vw as u64, vh as u64);
     // screen wider than visible part looks on wall: fill width, else fill height
     let (w, h) = if sw * fh * pd >= sh * fw * pn { (fw, sh * fw * pn / (sw * pd)) } else { (sw * fh * pd / (sh * pn), fh) };
@@ -533,6 +538,14 @@ mod tests {
         assert_eq!(fit_rect(1920, 1200), (102, 42, 820, 684));
         assert_eq!(fit_rect(1024, 768), (170, 42, 684, 684));
         assert_eq!(fit_rect(2560, 1080), (56, 128, 912, 512));
+    }
+
+    // easymp v1: whole frame, square pixels; 4:3 fills it, wider screens get top/bottom bars
+    #[test]
+    fn fit_rect_easymp_v1_uses_whole_frame() {
+        assert_eq!(fit_rect_for(1024, 768, true), (0, 0, STREAM_W, STREAM_H));
+        assert_eq!(fit_rect_for(1920, 1080, true), (0, 96, 1024, 576));
+        assert_eq!(fit_rect_for(1920, 1080, false), VISIBLE);
     }
 
     // fine black/white stripes average to gray, not lost to dropped pixels; bars stay black

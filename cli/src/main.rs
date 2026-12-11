@@ -30,6 +30,7 @@ fn main() {
         keyword: get_arg("--keyword"),
         give_up_after: get_arg("--give-up-after").and_then(|v| v.parse().ok()),
         full_frames_only: has_flag("--full-frames"),
+        easymp_v1: has_flag("--easymp-v1"),
     };
 
     // ctrl+c / sigterm drop flag, so we say goodbye to projector

@@ -386,6 +386,7 @@ async fn start_cast(
         keyword: keyword.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
         give_up_after: Some(3),
         full_frames_only: false,
+        easymp_v1: false,
     };
     let running = Arc::new(AtomicBool::new(true));
     let flag = running.clone();
