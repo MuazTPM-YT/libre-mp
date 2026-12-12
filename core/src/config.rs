@@ -173,3 +173,50 @@ fn config_base_dir() -> Option<PathBuf> {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
     }
 }
+
+// ui input checks at the app boundary, before nmcli / netsh / the projector see it. limits: ssid 32 bytes
+// (802.11), wpa passphrase 64, projector keyword field 16 ascii, name 64, ip plain ipv4. empty passes
+pub fn check_input(field: &str, value: &str) -> Result<(), String> {
+    let (max, ascii) = match field {
+        "ssid" => (32, false),
+        "password" => (64, false),
+        "keyword" => (16, true),
+        "name" => (64, false),
+        "ip" => {
+            return match value.is_empty() || value.parse::<std::net::Ipv4Addr>().is_ok() {
+                true => Ok(()),
+                false => Err(format!("\"{value}\" is not an IPv4 address like 192.168.88.1.")),
+            }
+        }
+        _ => return Err(format!("unknown field {field}")),
+    };
+    if value.len() > max {
+        return Err(format!("The {field} is too long ({} bytes, at most {max}).", value.len()));
+    }
+    if value.chars().any(char::is_control) || ascii && !value.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(format!("The {field} has characters that are not allowed."));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_input;
+
+    #[test]
+    fn inputs_are_checked() {
+        assert!(check_input("ssid", "EPSON-RESEARCHLAB").is_ok());
+        assert!(check_input("ssid", &"x".repeat(33)).is_err());
+        assert!(check_input("ssid", "a\nb").is_err());
+        assert!(check_input("password", "02000000000a").is_ok());
+        assert!(check_input("password", &"p".repeat(65)).is_err());
+        assert!(check_input("keyword", "2270").is_ok());
+        assert!(check_input("keyword", "22 70").is_err());
+        assert!(check_input("keyword", "ä").is_err());
+        assert!(check_input("ip", "192.168.88.1").is_ok());
+        assert!(check_input("ip", "").is_ok());
+        assert!(check_input("ip", "192.168.88.1; rm").is_err());
+        assert!(check_input("ip", "::1").is_err());
+        assert!(check_input("name", "Room 4").is_ok());
+    }
+}

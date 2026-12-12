@@ -241,6 +241,7 @@ async fn list_saved_projectors() -> Result<Vec<SavedProjectorDto>, String> {
 // remember projector; password into keychain. err = saved, but password not kept
 #[tauri::command]
 async fn save_projector(name: String, ssid: String, password: String, ip: String) -> Result<(), String> {
+    check(&[("name", &name), ("ssid", &ssid), ("password", &password), ("ip", &ip)])?;
     blocking(move || {
         let mut store = SavedProjectors::load();
         let p = SavedProjector { name, ssid, last_ip: ip, psk: String::new() };
@@ -338,9 +339,18 @@ fn longest_word(data: &[u8]) -> Option<String> {
         .max_by_key(|w| w.len())
 }
 
+// every (field, value) from the ui passes config::check_input
+fn check(fields: &[(&str, &str)]) -> Result<(), String> {
+    fields.iter().try_for_each(|(f, v)| config::check_input(f, v))
+}
+
 // join wi-fi (password or keychain). on fail, go back to old wi-fi
 #[tauri::command]
 async fn connect_to_wifi(state: State<'_, AppState>, ssid: String, password: Option<String>) -> Result<(), String> {
+    check(&[("ssid", &ssid), ("password", password.as_deref().unwrap_or_default())])?;
+    if ssid.is_empty() {
+        return Err("No Wi-Fi network name given.".into());
+    }
     logln!("[ui] join wi-fi {ssid:?}, password typed: {}", password.as_deref().is_some_and(|p| !p.is_empty()));
     let current = blocking(wifi::current_id).await?;
     logln!("[ui] wi-fi before join: {current:?}");
@@ -390,6 +400,13 @@ async fn start_cast(
     ip: Option<String>,
     keyword: Option<String>,
 ) -> Result<(), String> {
+    let keyword = keyword.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    check(&[
+        ("ssid", &ssid),
+        ("password", &password),
+        ("ip", ip.as_deref().unwrap_or_default()),
+        ("keyword", keyword.as_deref().unwrap_or_default()),
+    ])?;
     logln!(
         "[ui] start cast id {cast_id}: ssid {ssid:?}, password {} chars (redacted), ip {ip:?}, keyword {}",
         password.len(),
@@ -411,7 +428,7 @@ async fn start_cast(
         ssid,
         password,
         projector_ip: ip.and_then(|s| s.parse().ok()),
-        keyword: keyword.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
+        keyword,
         give_up_after: Some(3),
         full_frames_only: false,
         catch_callback: true,
