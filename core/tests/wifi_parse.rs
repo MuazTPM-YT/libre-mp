@@ -102,3 +102,23 @@ fn projector_names() {
     assert!(!is_projector_ssid("my-wifi-abcdefghijkl"));
     assert!(!is_projector_ssid("-fE8DSypQz51AR2Q"));
 }
+
+// the wi-fi password goes only into a user-only file that is gone afterwards, never into nmcli's args
+#[cfg(unix)]
+#[test]
+fn psk_stays_off_the_command_line() {
+    use libremp_core::wifi::{psk_line, psk_profile_args, SecretFile};
+    use std::os::unix::fs::PermissionsExt;
+    let add = psk_profile_args("EPSON-X", Some("wlan0"));
+    assert_eq!(add, ["connection", "add", "type", "wifi", "con-name", "EPSON-X", "ifname", "wlan0", "ssid", "EPSON-X", "wifi-sec.key-mgmt", "wpa-psk"]);
+    assert_eq!(psk_profile_args("EPSON-X", None), ["connection", "modify", "id", "EPSON-X", "wifi-sec.key-mgmt", "wpa-psk"]);
+    assert_eq!(psk_line("s3cret pw").unwrap(), "802-11-wireless-security.psk:s3cret pw\n");
+    assert!(psk_line("a\nb").is_err());
+    let path = {
+        let f = SecretFile::write(&psk_line("s3cret pw").unwrap()).unwrap();
+        assert_eq!(std::fs::metadata(&f.path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&f.path).unwrap(), "802-11-wireless-security.psk:s3cret pw\n");
+        f.path.clone()
+    };
+    assert!(!path.exists(), "secret file removed on drop");
+}

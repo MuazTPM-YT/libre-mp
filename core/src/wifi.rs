@@ -251,35 +251,109 @@ pub fn scan() -> Result<Vec<WifiNetwork>, String> {
     Ok(parse_nmcli(&String::from_utf8_lossy(&out.stdout)))
 }
 
-// join network. stale saved profile with no key gets dropped once and retried
+// join network. password never on nmcli's command line (any local user can read /proc/<pid>/cmdline): a
+// wpa-psk profile named after the ssid (made without its key, like `dev wifi connect` would name it), then
+// `connection up ... passwd-file`. open network: `dev wifi connect` as before. not seen yet: rescan, retry once
 #[cfg(not(any(target_os = "macos", windows)))]
 pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
-    let attempt = || match password.filter(|p| !p.is_empty()) {
-        Some(pw) => nmcli(&["dev", "wifi", "connect", ssid, "password", pw]),
-        None => nmcli(&["dev", "wifi", "connect", ssid]),
-    };
     let t = std::time::Instant::now();
-    let mut out = attempt()?;
-    log_join(ssid, password, &out, t);
-    // network list too old (projector just turned on): rescan, wait for it, try once more
-    if !out.status.success() && text(&out).contains("No network with SSID") {
-        logln!("[wifi] {ssid:?} not in NetworkManager's list yet; rescanning and retrying once");
-        let _ = nmcli(&["-t", "-f", "SSID", "device", "wifi", "list", "--rescan", "yes"]);
-        let t = std::time::Instant::now();
-        out = attempt()?;
-        log_join(ssid, password, &out, t);
+    let Some(pw) = password.filter(|p| !p.is_empty()) else {
+        let mut out = nmcli(&["dev", "wifi", "connect", ssid])?;
+        log_join(ssid, None, &out, t);
+        if !out.status.success() && text(&out).contains("No network with SSID") {
+            out = rescan_and(|| nmcli(&["dev", "wifi", "connect", ssid]), ssid, None)?;
+        }
+        return if out.status.success() { Ok(()) } else { Err(format!("Could not join {ssid}: {}", text(&out))) };
+    };
+    let secret = SecretFile::write(&psk_line(pw)?).map_err(|e| format!("Could not prepare the Wi-Fi password: {e}"))?;
+    let exists = nmcli(&["-t", "-f", "NAME", "connection", "show"])
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| nmcli_fields(l).first().is_some_and(|n| n == ssid)))
+        .unwrap_or(false);
+    let dev = if exists { None } else { Some(wifi_device().ok_or("No Wi-Fi adapter found.")?) };
+    let prep = nmcli(&psk_profile_args(ssid, dev.as_deref()).iter().map(String::as_str).collect::<Vec<_>>())?;
+    logln!("[wifi] {} profile {ssid:?} (wpa-psk, no key stored by this step): {}", if exists { "update" } else { "add" }, prep.status);
+    if !prep.status.success() {
+        return Err(format!("Could not set up {ssid}: {}", text(&prep)));
     }
-    if !out.status.success() && text(&out).contains("key-mgmt") {
-        logln!("[wifi] stale saved profile for {ssid:?} without key; deleting it once and retrying");
-        let _ = nmcli(&["connection", "delete", "id", ssid]);
-        let t = std::time::Instant::now();
-        out = attempt()?;
-        log_join(ssid, password, &out, t);
+    let path = secret.path.to_string_lossy().into_owned();
+    let up = || nmcli(&["connection", "up", "id", ssid, "passwd-file", &path]);
+    let mut out = up()?;
+    log_join(ssid, Some(pw), &out, t);
+    if !out.status.success() {
+        out = rescan_and(up, ssid, Some(pw))?;
     }
     if out.status.success() {
         Ok(())
     } else {
         Err(format!("Could not join {ssid}: {}", text(&out)))
+    }
+}
+
+// network list too old (projector just turned on): rescan, then one more try
+#[cfg(not(any(target_os = "macos", windows)))]
+fn rescan_and(
+    attempt: impl Fn() -> Result<std::process::Output, String>,
+    ssid: &str,
+    pw: Option<&str>,
+) -> Result<std::process::Output, String> {
+    logln!("[wifi] {ssid:?} did not join; rescanning and retrying once");
+    let _ = nmcli(&["-t", "-f", "SSID", "device", "wifi", "list", "--rescan", "yes"]);
+    let t = std::time::Instant::now();
+    let out = attempt()?;
+    log_join(ssid, pw, &out, t);
+    Ok(out)
+}
+
+// first wi-fi device, for a new profile
+#[cfg(not(any(target_os = "macos", windows)))]
+fn wifi_device() -> Option<String> {
+    let out = nmcli(&["-t", "-f", "DEVICE,TYPE", "device"]).ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().map(nmcli_fields).find(|f| f.get(1).is_some_and(|t| t == "wifi"))?.into_iter().next()
+}
+
+// nmcli args that make (dev given) or fix up (no dev) the ssid's wpa-psk profile. never holds the key
+pub fn psk_profile_args(ssid: &str, dev: Option<&str>) -> Vec<String> {
+    let mut a: Vec<&str> = match dev {
+        Some(d) => vec!["connection", "add", "type", "wifi", "con-name", ssid, "ifname", d, "ssid", ssid],
+        None => vec!["connection", "modify", "id", ssid],
+    };
+    a.extend(["wifi-sec.key-mgmt", "wpa-psk"]);
+    a.into_iter().map(String::from).collect()
+}
+
+// passwd-file line (nmcli(1) `connection up`); a line break would split it, so refuse
+pub fn psk_line(pw: &str) -> Result<String, String> {
+    if pw.contains(['\n', '\r']) {
+        return Err("The Wi-Fi password has a line break in it.".into());
+    }
+    Ok(format!("802-11-wireless-security.psk:{pw}\n"))
+}
+
+// secret in a fresh user-only file (runtime dir when there is one), gone when dropped, on every path
+pub struct SecretFile {
+    pub path: std::path::PathBuf,
+}
+
+impl SecretFile {
+    pub fn write(content: &str) -> std::io::Result<Self> {
+        use std::io::Write;
+        let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).filter(|d| d.is_dir());
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = dir.unwrap_or_else(std::env::temp_dir).join(format!("libremp-psk-{}-{nanos}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&path)?;
+        let file = SecretFile { path };
+        f.write_all(content.as_bytes())?;
+        Ok(file)
+    }
+}
+
+impl Drop for SecretFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
