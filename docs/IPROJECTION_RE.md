@@ -252,6 +252,66 @@ Same tools as §3c. Compared item by item with what iProjection would send to EB
 5. **Not traced** — the `0x0108` status reply (built in `CProjectorManagerNSC10::AnalysisUserList`), login bytes 5–12
    (copied from RESEARCHLAB), and the 30 s unsolicited `0x0108` LibreMP sends.
 
+## 3e. Second pass: Mac 4.04, Windows 4.10 and EasyMP 2.86 (2026-12-12)
+
+Tools: REA 6.10.1 with Ghidra 12.2, `decompile-all` on Mac `EMP_PJCON`, `EMP_NMANG`, `EMP_ENGN`, `EMP_MCFD`
+(C++ symbols), Windows 4.10 `EMP_PJCON.dll`, `EMP_NMANG.dll`, and EasyMP Network Projection 2.86
+(`epson16189.exe`: `EMP_PJCON.dll`, `EMP_NMANG.dll`, `EMP_NSC.exe`; names from its own log strings).
+Static reading only. Addresses: Mac `PJCON:0x…`, Windows `0x18…`, 2.86 `0x10…`.
+O = Observed in code, I = Inferred, U = Unknown.
+
+**Login and session (NSC10)**
+- O: the login ext section is `u32 total`, then `u32 tag, u32 len, data` items. No item count
+  (`GetCreateExtSectionData` PJCON:0x2eba6). See §3c item 5.
+- O: 0x0102 byte 30 is never read, on Mac or Windows. A refusal is 0x0103 (category u32 @4, cause u32 @8).
+  0x0102 byte 4 = keep-alive mode (0 TCP, 1 UDP, 2 TCP both ways); byte 5 bit 3 = "send the 36-byte
+  identifier on 3621" (`AnalyzeEconData` PJCON:0x7a14c). RESEARCHLAB replies `01 01 00 00 02 08`: mode 2, bit set.
+- O: the identifier goes out only when that bit is set (`StartPConPicture` PJCON:0x9367e). Its ID field is
+  the projector-assigned user ID on NSC10, the PC IPv4 on the old path. I: EB-536Wi and PowerLite 4650 clear the bit,
+  which is why PR #8 and PR #5 saw no identifier.
+- O: 0x0016 u32 @4: 1 = pause, 0 or 3 = resume.
+- O: 0x0108 goes once, after the first 0x010E, and is retried until 0x0109 / 0x010A. LibreMP answers every 0x010E
+  and sends it every 30 s; this works on RESEARCHLAB and is left as is.
+
+**Old dialect (NSC, EasyMP 2.86 and older projectors)**
+- O: 2.86 always uses the old messages (`EMP_NSC.exe` sets application kind 0 at 0x46fc6d): login 0x0004
+  (0x0012 when interrupting), reply 0x0005. No 0x010E / 0x0108 / 0x0110, no identifier on 3621.
+- O: refusals 0x0008 (category u32 @4, cause @8), 0x0009 (interrupted), 0x000D (I: keyword mismatch), 0x0111.
+- O: 0x0005: name at 4..36, state at 36, keep-alive mode at 37. No status byte is checked.
+- O: 0x000A every 5 s (1 s in mode 1) (`CKeepAlive::StartKeepAlive` 0x1007af50).
+- O: after 0x0005 the client waits for 0x0016 only when record 8 has PauseAndResume (byte 0 bit 2).
+- O: login 0x0004 = the same 48-byte head as 0x0101 (`MakeReqConnect` 0x1008e8a0), with the PC netmask at 13 and the
+  PC gateway at 17, one 26-byte record (MAC, keyword, projector IP), and a flat ext section (no item count):
+  ClientResolution items only.
+- O: capability record 1 byte 0 is the platform ID (9 = IM-L2 = PowerLite 4650; RESEARCHLAB 0x0b). PR #5's
+  "version byte" is this ID, so it cannot pick the dialect.
+- I: record 10 (MultiPC) marks NSC10: RESEARCHLAB, EBC0E9E5 and EB-536Wi send it and take 0x0101;
+  PowerLite 4650 does not, and takes 0x0004. LibreMP uses this rule.
+
+**Picture**
+- O: META (`CProjectorNetwork::ChangeConfiguration` PJCON:0xed64) goes only when record 8 byte 0 bit 1
+  (DynamicResolutionChange) is set, only at start and on a display change, not with every key frame.
+  46-byte 0xCC form only when record 8 byte 3 bit 2 is set, else the 24-byte 0xC8 form. PR #5's 24-byte block is the
+  0xC8 form for 1024×768 at 32 bpp. EBC0E9E5 (byte 3 = 0x51) gets 0xC8; RESEARCHLAB (0xd5) gets 0xCC.
+- O: fit (`SetPicturePartition` PJCON:0x82d92 + `CalcMargin`; 2.86 `0x10069780`): the PC screen is padded to the frame
+  aspect, scaled uniformly and centred. Square pixels, no overscan logic. Box x = (margin x / 2) × frame w / padded w.
+  This gives the two captured boxes exactly: 1600×900 in 1024×768 = (0, 96, 1024, 576); 1600×1200 in 1280×800 =
+  (106, 0, 1066, 800).
+- O: frame size (`Capability::getDataWidth` PJCON:0x1740a): platform ≤ 4 = record 3 panel; else the panel when it equals
+  record 4, else a literal 800 (U: maybe a decompiler artefact). Record 11 bit 0 = client-resolution table
+  (0 640×480 … 11 1920×1080; full list in `target/re/out/report-media.md`).
+- O: dirty areas (`CreateResizeRect` PJCON:0x846bc): 8×8 cells merged, then +16 px on every side for JPEG, clamped,
+  start floored to 16, size rounded up to 16 with a 48 minimum, cut at the record 5 maximum (624×416).
+- O: JPEG quality 80 by default, 30–50 under bandwidth pressure. No periodic full frame: a 500 ms idle resend of
+  recently sent cells instead.
+- O: audio packets are `C9` + u32 LE length + PCM, every 50 ms, only when audio is on. 2.86 sends nothing until the
+  sound driver gives data.
+
+**Hardware facts that the code does not explain**
+- RESEARCHLAB shows the 1024×768 frame stretched to 16:9 and cuts ~5.5 % off each edge (grid and circle photos).
+  iProjection has no code for this, so its own picture would look the same there. LibreMP keeps its measured
+  `VISIBLE` / `PIXEL_ASPECT` fit for now.
+
 ## 4. Still unknown
 
 - **Projector Keyword placement.** Not yet found in the code. LibreMP's placement (16 bytes after
