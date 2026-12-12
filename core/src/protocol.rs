@@ -935,6 +935,7 @@ impl EpsonClient {
         ssid: &str,
         proj_ip_override: Option<Ipv4Addr>,
         keyword: Option<&str>,
+        dialect: Dialect,
     ) -> io::Result<Self> {
         // ── 1. Registration: find the projector on the first address that answers
         let mut candidates = projector_candidates(proj_ip_override);
@@ -1018,8 +1019,8 @@ impl EpsonClient {
         std::thread::sleep(Duration::from_millis(100));
 
         // ── 2. Authentication ────────────────────────────────────────────
-        let old = id.caps.old_dialect();
-        logln!("[*]    Authenticating ({})...", if old { "old login 0x0004: no record 10" } else { "login 0x0101" });
+        let old = dialect.old(&id.caps);
+        logln!("[*]    Authenticating ({}, projector type {dialect:?})...", if old { "old login 0x0004" } else { "login 0x0101" });
         let mut s_auth = open(proj_ip, PORT_CONTROL)?;
         let mut ctl = EempBuf::default();
         let gateway = default_gateways().first().copied().unwrap_or(Ipv4Addr::UNSPECIFIED);
@@ -1253,6 +1254,35 @@ fn refusal(cmd: u32, p: &[u8]) -> Option<String> {
         CMD_INTERRUPTED => Some("Another computer took over the projector.".into()),
         CMD_CLIENT_ERROR => Some("The projector refused the connection. If it shows a Projector Keyword, enter it.".into()),
         _ => None,
+    }
+}
+
+// login dialect. auto: record 10 decides (ProjectorCaps::old_dialect); new / old: user override in settings
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Dialect {
+    #[default]
+    Auto,
+    New,
+    Old,
+}
+
+impl Dialect {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "new" => Some(Self::New),
+            "old" => Some(Self::Old),
+            _ => None,
+        }
+    }
+
+    // true = old login 0x0004 (EasyMP 2.86 path)
+    pub fn old(self, caps: &ProjectorCaps) -> bool {
+        match self {
+            Self::Auto => caps.old_dialect(),
+            Self::New => false,
+            Self::Old => true,
+        }
     }
 }
 

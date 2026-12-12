@@ -32,6 +32,7 @@ fn main() {
         give_up_after: get_arg("--give-up-after").and_then(|v| v.parse().ok()),
         full_frames_only: has_flag("--full-frames"),
         catch_callback: true,
+        dialect: Default::default(),
     };
 
     // ctrl+c / sigterm drop flag, so we say goodbye to projector

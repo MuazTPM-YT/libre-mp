@@ -36,6 +36,7 @@ pub struct CastOptions {
     pub full_frames_only: bool,
     // listen on tcp/udp 3620 while casting and log projector call-backs (diagnostic only)
     pub catch_callback: bool,
+    pub dialect: protocol::Dialect,
 }
 
 // cast progress, told to ui
@@ -116,7 +117,7 @@ pub fn run_with(
         crate::log::network_snapshot(&format!("connect attempt {}", failures + 1));
         on_event(CastEvent::Connecting { attempt: failures + 1 });
         let mut client =
-            match protocol::EpsonClient::connect(&opts.password, &opts.ssid, opts.projector_ip, opts.keyword.as_deref()) {
+            match protocol::EpsonClient::connect(&opts.password, &opts.ssid, opts.projector_ip, opts.keyword.as_deref(), opts.dialect) {
                 Ok(c) => c,
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                     logln!("[-] Connection refused: {e}");

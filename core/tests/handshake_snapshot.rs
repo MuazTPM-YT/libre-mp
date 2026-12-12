@@ -2,7 +2,7 @@
 
 use std::net::Ipv4Addr;
 use libremp_core::protocol::{
-    auth_payload, auth_payload_old, parse_registration_response, registration_payload, reject_reason, response_0x0108, MultiPc,
+    auth_payload, auth_payload_old, Dialect, parse_registration_response, registration_payload, reject_reason, response_0x0108, MultiPc,
     ProjectorCaps,
 };
 
@@ -267,6 +267,17 @@ fn dialect_follows_record_10() {
     assert!(!researchlab_caps().old_dialect());
     assert!(!ProjectorCaps::parse(&unhex(EBC_CAPS)).old_dialect());
     assert!(!ProjectorCaps::default().old_dialect(), "no capabilities at all: keep the tested new login");
+}
+
+// settings override beats record 10; auto follows it
+#[test]
+fn dialect_override() {
+    assert!(Dialect::Auto.old(&old_caps()));
+    assert!(!Dialect::Auto.old(&researchlab_caps()));
+    assert!(Dialect::Old.old(&researchlab_caps()));
+    assert!(!Dialect::New.old(&old_caps()));
+    assert_eq!(["auto", "new", "old"].map(Dialect::parse), [Some(Dialect::Auto), Some(Dialect::New), Some(Dialect::Old)]);
+    assert_eq!(Dialect::parse("v9"), None);
 }
 
 #[test]

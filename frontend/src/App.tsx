@@ -289,7 +289,14 @@ function App() {
       castIdRef.current = id;
       castTargetRef.current = t;
       setStatus({ kind: 'working', target: t, detail: 'Starting…', cancellable: true });
-      await invoke('start_cast', { castId: id, ssid: t.ssid, password: t.password, ip: t.ip || null, keyword: t.keyword ?? null });
+      await invoke('start_cast', {
+        castId: id,
+        ssid: t.ssid,
+        password: t.password,
+        ip: t.ip || null,
+        keyword: t.keyword ?? null,
+        dialect: settings.projectorType,
+      });
       return true;
     } catch (e) {
       if (stale()) return false;
@@ -299,7 +306,7 @@ function App() {
       invoke('stop_cast').catch(() => {});
       return false;
     }
-  }, []);
+  }, [settings.projectorType]);
 
   // user stop or cancel: forget cast id first so its end event is ignored
   const stop = useCallback(async () => {

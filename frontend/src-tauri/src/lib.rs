@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use libremp_core::config::{self, SavedProjector, SavedProjectors};
 use libremp_core::session::{self, CastError, CastEvent, CastOptions, FailKind};
+use libremp_core::protocol::Dialect;
 use libremp_core::logln;
 use libremp_core::wifi::{self, WifiNetwork};
 use serde::Serialize;
@@ -395,8 +396,9 @@ struct CastEnd {
     error: Option<CastError>,
 }
 
-// start cast thread. progress on "cast-event", end on "cast-end"
+// start cast thread. progress on "cast-event", end on "cast-end". args are named ipc fields, so no struct
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_cast(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -405,8 +407,13 @@ async fn start_cast(
     password: String,
     ip: Option<String>,
     keyword: Option<String>,
+    dialect: Option<String>,
 ) -> Result<(), String> {
     let keyword = keyword.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    let dialect = match dialect.as_deref() {
+        None => Dialect::Auto,
+        Some(d) => Dialect::parse(d).ok_or("Unknown projector type.")?,
+    };
     check(&[
         ("ssid", &ssid),
         ("password", &password),
@@ -414,7 +421,7 @@ async fn start_cast(
         ("keyword", keyword.as_deref().unwrap_or_default()),
     ])?;
     logln!(
-        "[ui] start cast id {cast_id}: ssid {ssid:?}, password {} chars (redacted), ip {ip:?}, keyword {}",
+        "[ui] start cast id {cast_id}: ssid {ssid:?}, password {} chars (redacted), ip {ip:?}, keyword {}, projector type {dialect:?}",
         password.len(),
         if keyword.as_deref().is_some_and(|k| !k.trim().is_empty()) { "given (redacted)" } else { "none" }
     );
@@ -438,6 +445,7 @@ async fn start_cast(
         give_up_after: Some(3),
         full_frames_only: false,
         catch_callback: true,
+        dialect,
     };
     let running = Arc::new(AtomicBool::new(true));
     let flag = running.clone();
