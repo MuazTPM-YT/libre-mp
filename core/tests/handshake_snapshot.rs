@@ -286,3 +286,80 @@ fn old_login_without_client_resolution_has_no_ext() {
     assert_eq!(p.len(), 20 + 48 + 26);
     assert_eq!(p[21], 0);
 }
+
+// ── never panic on what a projector, a QR code or a Wi-Fi beacon sends ──
+
+// xorshift64*, std only; fixed seed so a failure repeats
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+    // real capture with flips, cuts, inserts and length-field junk; sometimes pure noise
+    fn mutate(&mut self, seed: &[u8]) -> Vec<u8> {
+        if self.below(8) == 0 {
+            return (0..self.below(600)).map(|_| self.next() as u8).collect();
+        }
+        let mut v = seed.to_vec();
+        for _ in 0..1 + self.below(8) {
+            let at = self.below(v.len() + 1);
+            let last = at.min(v.len().saturating_sub(1));
+            match self.below(5) {
+                0 if !v.is_empty() => v[last] ^= 1 << self.below(8),
+                1 => v.truncate(at),
+                2 => v.insert(at, self.next() as u8),
+                3 if at + 4 <= v.len() => v[at..at + 4].copy_from_slice(&[0xff, 0xff, 0xff, 0x7f]),
+                _ if !v.is_empty() => v[last] = self.next() as u8,
+                _ => {}
+            }
+        }
+        v
+    }
+}
+
+#[test]
+fn parsers_never_panic() {
+    use libremp_core::protocol::{search_reply_name, EempBuf};
+    use libremp_core::{qr, wifi};
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let caps: Vec<Vec<u8>> = [EBC_CAPS].iter().map(|c| unhex(c)).chain([unhex(OLD_CAPS)[20..].to_vec()]).collect();
+    let wire: Vec<Vec<u8>> = [WIN_REGISTRATION_RESP, WIN_0108, WIN_AUTH, OLD_CAPS].iter().map(|c| unhex(c)).collect();
+    for i in 0..100_000 {
+        let c = rng.mutate(&caps[i % caps.len()]);
+        let _ = ProjectorCaps::parse(&c);
+        let w = rng.mutate(&wire[i % wire.len()]);
+        let _ = parse_registration_response(&w);
+        let _ = search_reply_name(&w);
+        let mut buf = EempBuf::default();
+        for part in w.chunks(1 + rng.below(64)) {
+            buf.push(part);
+            let _ = buf.take();
+        }
+        let _ = qr::parse(&w);
+        let _ = qr::parse_deobfuscated(&w);
+    }
+    // beacon names reach these through nmcli / netsh / system_profiler text
+    let alphabet: Vec<char> = ":\\\n\r\t {}[]\",*-ÄSSID BSSID WPA2 0123456789abcdef".chars().collect();
+    for _ in 0..20_000 {
+        let s: String = (0..rng.below(200)).map(|_| alphabet[rng.below(alphabet.len())]).collect();
+        let _ = wifi::parse_nmcli(&s);
+        let _ = wifi::parse_netsh_networks(&s);
+        let _ = wifi::parse_netsh_interfaces(&s);
+        let _ = wifi::netsh_current(&s);
+        let _ = wifi::parse_system_profiler(&s);
+        let _ = wifi::is_projector_ssid(&s);
+    }
+    for _ in 0..300 {
+        let (w, h) = (1 + rng.below(40), 1 + rng.below(40));
+        let gray: Vec<u8> = (0..w * h).map(|_| if rng.below(2) == 0 { 0 } else { 255 }).collect();
+        let _ = qr::parse_from_luma(w, h, &gray);
+        let _ = qr::parse_from_rgb(w as u32, h as u32, &gray);
+    }
+}
