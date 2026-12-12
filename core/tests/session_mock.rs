@@ -315,7 +315,8 @@ fn fake_projector_session() {
     assert_eq!(b[0], (true, 4, 1024 * 768), "first frame whole, with meta");
     let partial: Vec<_> = b[1..].iter().filter(|x| x.2 < 1024 * 768).collect();
     assert!(partial.len() >= 8, "later frames send only changed parts: {b:?}");
-    assert!(partial.iter().all(|x| x.2 <= 2 * 64 * 32), "parts small: {b:?}");
+    // square spans two 32 px cells (64x32), padded 16 px each side = 96x64; old and new spot
+    assert!(partial.iter().all(|x| x.2 <= 2 * 96 * 64), "parts small: {b:?}");
     assert!(b[1..].iter().all(|x| !x.0), "META only once, the screen size never changed: {b:?}");
     drop(seen);
 

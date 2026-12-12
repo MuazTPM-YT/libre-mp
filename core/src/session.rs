@@ -238,9 +238,9 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
 
             let plan = match &prev {
                 _ if new_display => Plan::Full,
-                Some(p) if !full_only && last_full.elapsed() < FULL_REFRESH => match dirty_rects(p, &screen, tile) {
+                Some(p) if !full_only && last_full.elapsed() < FULL_REFRESH => match dirty_rects(p, &screen) {
                     Some(r) if r.is_empty() => Plan::Skip,
-                    Some(r) => Plan::Partial(r),
+                    Some(r) => Plan::Partial(send_tiles(&r, tile)),
                     None => Plan::Full,
                 },
                 _ => Plan::Full,
@@ -315,8 +315,8 @@ fn display_meta(caps: &protocol::ProjectorCaps, screen: Option<(u32, u32)>) -> O
     protocol::meta_block(caps, (u(STREAM_W), u(STREAM_H)), (u(sw), u(sh)), (u(x), u(y), u(w), u(h)))
 }
 
-// changed areas between two rgb frames, cut to tile size. empty = no change, none = send whole frame
-pub fn dirty_rects(prev: &[u8], cur: &[u8], tile: (u16, u16)) -> Option<Vec<Rect>> {
+// changed areas between two rgb frames, in 32 px cells (send_tiles pads and cuts them). empty = no change, none = send whole frame
+pub fn dirty_rects(prev: &[u8], cur: &[u8]) -> Option<Vec<Rect>> {
     let (w, h) = (STREAM_W as usize, STREAM_H as usize);
     if prev.len() != cur.len() || cur.len() != w * h * 3 {
         return None;
@@ -387,7 +387,29 @@ pub fn dirty_rects(prev: &[u8], cur: &[u8], tile: (u16, u16)) -> Option<Vec<Rect
     if rects.iter().map(rect_area).sum::<u32>() as f32 > MAX_PARTIAL_AREA * (w * h) as f32 {
         return None;
     }
-    Some(rects.iter().flat_map(|r| split_tile(r, tile)).collect())
+    Some(rects)
+}
+
+// jpeg margin around a change (iProjection ExpandRectList PJCON:0x856e0)
+const PAD: u16 = 16;
+
+// changed areas to the tiles iProjection sends (ExpandRectList + AlignRectList): +16 px every side, start floored
+// to 16, size up to 16 with a 48 minimum, inside the frame, cut at the tile limit. jpeg edges then sit on
+// unchanged pixels, so no seam shows next to the change
+pub fn send_tiles(rects: &[Rect], tile: (u16, u16)) -> Vec<Rect> {
+    let (fw, fh) = (STREAM_W as u16, STREAM_H as u16);
+    let grow = |at: u16, len: u16, max: u16| {
+        let a = at.saturating_sub(PAD) & !15;
+        let b = (at + len + PAD).min(max);
+        (a, (b - a).next_multiple_of(16).max(48).min(max - a))
+    };
+    rects
+        .iter()
+        .flat_map(|r| {
+            let ((x, w), (y, h)) = (grow(r.x, r.w, fw), grow(r.y, r.h, fh));
+            split_tile(&Rect { x, y, w, h }, tile)
+        })
+        .collect()
 }
 
 // pixel count of rect
@@ -443,13 +465,13 @@ mod tests {
             let cur = capture::fit_bgra_to_rgb(&src, sw, sh);
             scale += t.elapsed();
             let t = Instant::now();
-            let rects = dirty_rects(&prev, &cur, MAX_TILE);
+            let rects = send_tiles(&dirty_rects(&prev, &cur).unwrap_or_default(), MAX_TILE);
             diff += t.elapsed();
             let t = Instant::now();
             assert!(encode_all(&cur, &whole).iter().all(|j| j.len() > 1000), "jpeg came out empty");
             full += t.elapsed();
             let t = Instant::now();
-            encode_all(&cur, &rects.unwrap_or_default());
+            encode_all(&cur, &rects);
             part += t.elapsed();
             prev = cur;
         }
@@ -476,7 +498,7 @@ mod tests {
     // same frame, nothing to send
     #[test]
     fn no_change_is_empty() {
-        assert_eq!(dirty_rects(&blank(), &blank(), MAX_TILE), Some(vec![]));
+        assert_eq!(dirty_rects(&blank(), &blank()), Some(vec![]));
     }
 
     // small change snaps out to 32px cells
@@ -484,7 +506,7 @@ mod tests {
     fn small_change_snaps_to_cells() {
         let mut cur = blank();
         paint(&mut cur, 40, 70, 10, 3);
-        assert_eq!(dirty_rects(&blank(), &cur, MAX_TILE), Some(vec![Rect { x: 32, y: 64, w: 32, h: 32 }]));
+        assert_eq!(dirty_rects(&blank(), &cur), Some(vec![Rect { x: 32, y: 64, w: 32, h: 32 }]));
     }
 
     // two far spots stay two parts
@@ -493,9 +515,22 @@ mod tests {
         let mut cur = blank();
         paint(&mut cur, 0, 0, 5, 5);
         paint(&mut cur, 1000, 680, 5, 5);
-        let r = dirty_rects(&blank(), &cur, MAX_TILE).unwrap();
+        let r = dirty_rects(&blank(), &cur).unwrap();
         assert_eq!(r.len(), 2);
         assert!(r.contains(&Rect { x: 992, y: 672, w: 32, h: 32 }));
+    }
+
+    // a change grows 16 px each side, aligned to 16, min 48, clamped at the frame edge, split at the tile limit
+    #[test]
+    fn send_tiles_pad_like_iprojection() {
+        let small = send_tiles(&[Rect { x: 32, y: 64, w: 32, h: 32 }], MAX_TILE);
+        assert_eq!(small, [Rect { x: 16, y: 48, w: 64, h: 64 }]);
+        let corner = send_tiles(&[Rect { x: 992, y: 736, w: 32, h: 32 }], MAX_TILE);
+        assert_eq!(corner, [Rect { x: 976, y: 720, w: 48, h: 48 }]);
+        let tiny = send_tiles(&[Rect { x: 0, y: 0, w: 8, h: 8 }], MAX_TILE);
+        assert_eq!(tiny, [Rect { x: 0, y: 0, w: 48, h: 48 }]);
+        let wide = send_tiles(&[Rect { x: 0, y: 0, w: 640, h: 32 }], MAX_TILE);
+        assert_eq!(wide, [Rect { x: 0, y: 0, w: 624, h: 48 }, Rect { x: 624, y: 0, w: 32, h: 48 }]);
     }
 
     // tall same-width runs merge into one part
@@ -503,7 +538,7 @@ mod tests {
     fn column_merges() {
         let mut cur = blank();
         paint(&mut cur, 100, 100, 50, 200);
-        assert_eq!(dirty_rects(&blank(), &cur, MAX_TILE), Some(vec![Rect { x: 96, y: 96, w: 64, h: 224 }]));
+        assert_eq!(dirty_rects(&blank(), &cur), Some(vec![Rect { x: 96, y: 96, w: 64, h: 224 }]));
     }
 
     // big change means whole frame
@@ -511,7 +546,7 @@ mod tests {
     fn big_change_is_full() {
         let mut cur = blank();
         paint(&mut cur, 0, 0, 1024, 600);
-        assert_eq!(dirty_rects(&blank(), &cur, MAX_TILE), None);
+        assert_eq!(dirty_rects(&blank(), &cur), None);
     }
 
     // many spots merge down to few parts that still cover every spot
@@ -521,7 +556,7 @@ mod tests {
         for i in 0..10 {
             paint(&mut cur, i * 64, 300, 4, 4);
         }
-        let r = dirty_rects(&blank(), &cur, MAX_TILE).unwrap();
+        let r = dirty_rects(&blank(), &cur).unwrap();
         assert_eq!(r.len(), MAX_RECTS);
         assert!((0..10).all(|i| r.iter().any(|p| p.x as usize <= i * 64 && i * 64 < (p.x + p.w) as usize && p.y == 288)));
         assert_eq!(r.iter().map(rect_area).sum::<u32>(), 12 * 32 * 32);
@@ -535,7 +570,7 @@ mod tests {
             paint(&mut cur, 10 + i * 64, 10, 4, 4);
             paint(&mut cur, 1000 - i * 64, 740, 4, 4);
         }
-        let r = dirty_rects(&blank(), &cur, MAX_TILE).unwrap();
+        let r = dirty_rects(&blank(), &cur).unwrap();
         assert!(r.iter().map(rect_area).sum::<u32>() < 20 * 32 * 32, "{r:?}");
     }
 
@@ -548,7 +583,7 @@ mod tests {
                 paint(&mut cur, c * 32, r * 32, 2, 2);
             }
         }
-        assert_eq!(dirty_rects(&blank(), &cur, MAX_TILE), None);
+        assert_eq!(dirty_rects(&blank(), &cur), None);
     }
 
     // wide part cut at windows tile limits, all 16-aligned
@@ -563,7 +598,7 @@ mod tests {
     // wrong size input never panics
     #[test]
     fn bad_size_is_full() {
-        assert_eq!(dirty_rects(&[0; 10], &[0; 10], MAX_TILE), None);
+        assert_eq!(dirty_rects(&[0; 10], &[0; 10]), None);
     }
 
     // whole frame cut at default limit = windows' four keyframe tiles, byte for byte layout
