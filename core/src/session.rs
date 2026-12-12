@@ -212,7 +212,8 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
             if let Err(e) = client.service_control() {
                 break 'cast format!("Control channel: {e}");
             }
-            if last_heartbeat.elapsed() > Duration::from_secs(30) {
+            // old path has no 0x010E / 0x0108 at all
+            if !client.old_dialect && last_heartbeat.elapsed() > Duration::from_secs(30) {
                 let _ = client.send_control("0x0108 status reply (30 s heartbeat)", &protocol::response_0x0108(my_ip));
                 last_heartbeat = Instant::now();
             }

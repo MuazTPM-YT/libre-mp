@@ -36,6 +36,15 @@ const CMD_READY: u32 = 0x0110;
 const CMD_STREAM_GO: u32 = 0x0016;
 // bare-header keep-alive, seen in iProjection 4.10 CKeepAlive::Exec
 const CMD_KEEPALIVE: u32 = 0x000A;
+// old dialect (EasyMP 2.86 CEconProjectionClientNSC): login 0x0004, accepted 0x0005, refusals 0x0008 / 0x0009 / 0x000D
+const CMD_AUTH_OLD: u32 = 0x0004;
+const CMD_AUTH_OK_OLD: u32 = 0x0005;
+const CMD_DISCONNECT_CLIENT: u32 = 0x0008;
+const CMD_INTERRUPTED: u32 = 0x0009;
+const CMD_CLIENT_ERROR: u32 = 0x000D;
+const CMD_PICTURE_STOP: u32 = 0x0111;
+// 2.86 CKeepAlive::StartKeepAlive: 0x000A every 5 s on the old path
+const KEEPALIVE_EVERY_OLD: Duration = Duration::from_secs(5);
 // iProjection runs it in mode 2 (tcp duplex) with a 15 s interval for its app kind (CKeepAlive::StartKeepAlive)
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(15);
 
@@ -89,6 +98,29 @@ fn default_gateways() -> Vec<Ipv4Addr> {
         }
     }
     out
+}
+
+// netmask of the local network that holds my_ip (old login sends it). linux reads the route table; else 0.0.0.0
+fn local_netmask(my_ip: Ipv4Addr) -> Ipv4Addr {
+    #[cfg(target_os = "linux")]
+    if let Ok(table) = std::fs::read_to_string("/proc/net/route") {
+        let me = u32::from_le_bytes(my_ip.octets());
+        let hex = |c: &str| u32::from_str_radix(c, 16).ok();
+        let best = table
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                let (dest, mask) = (hex(cols.get(1)?)?, hex(cols.get(7)?)?);
+                (mask != 0 && me & mask == dest).then_some(mask)
+            })
+            .max_by_key(|m| m.count_ones());
+        if let Some(m) = best {
+            return Ipv4Addr::from(m.to_le_bytes());
+        }
+    }
+    let _ = my_ip;
+    Ipv4Addr::UNSPECIFIED
 }
 
 // where to look: given ip, then gateways, then epson default
@@ -230,6 +262,11 @@ fn cmd_name(cmd: u32) -> &'static str {
         CMD_REGISTER_MAC => "capabilities",
         CMD_STREAM_GO => "stream go",
         CMD_KEEPALIVE => "keep-alive",
+        CMD_AUTH_OLD => "old login",
+        CMD_AUTH_OK_OLD => "old login reply",
+        CMD_DISCONNECT_CLIENT => "disconnect client",
+        CMD_INTERRUPTED => "interrupted",
+        CMD_CLIENT_ERROR => "client error",
         1 => "udp search",
         0x0101 => "login",
         CMD_AUTH_OK => "login reply",
@@ -240,7 +277,7 @@ fn cmd_name(cmd: u32) -> &'static str {
         0x0109 => "status answer",
         CMD_STATUS_QUERY => "status query",
         CMD_READY => "ready to stream",
-        0x0111 => "video reset",
+        CMD_PICTURE_STOP => "video reset",
         _ => "unknown",
     }
 }
@@ -415,6 +452,8 @@ pub struct ProjectorCaps {
     pub multi_pc: Option<MultiPc>,
     // audio record (7): (encoding, parameter) pairs, encoding 0 skipped, first of each kept
     pub audio: Vec<(u8, u8)>,
+    // client resolution record (11): byte 0 bit 0 = projector wants a resolution id in the login
+    pub client_resolution: Vec<u8>,
 }
 
 // pcm format iProjection sends on the audio channel, from audio record 7
@@ -499,6 +538,7 @@ impl ProjectorCaps {
                     })
                 }
                 8 => caps.flags = data.to_vec(),
+                11 => caps.client_resolution = data.to_vec(),
                 // 2 header bytes, then (encoding, parameter) pairs (NMANG FUN_18000b290 / FUN_18000b4c0)
                 7 => {
                     for pair in data.get(2..).unwrap_or_default().as_chunks::<2>().0 {
@@ -585,6 +625,16 @@ impl ProjectorCaps {
     // flag byte 0 bit 7. RESEARCHLAB sets it; what iProjection does without it is not traced yet
     pub fn unidirectional_tcp(&self) -> bool {
         self.flag(0, 7)
+    }
+
+    // record 8 byte 0 bit 2: projector starts paused and sends 0x0016 to resume
+    pub fn pause_and_resume(&self) -> bool {
+        self.flag(0, 2)
+    }
+
+    // no record 10 (MultiPC) = old login 0x0004, like EasyMP 2.86. no capabilities at all: new login, as tested
+    pub fn old_dialect(&self) -> bool {
+        self.multi_pc.is_none() && !self.flags.is_empty()
     }
 
     // one flag bit; missing byte = no
@@ -744,6 +794,60 @@ pub fn auth_payload(
     p
 }
 
+// client resolution ids (EasyMP 2.86 table 0x10004be0)
+const CLIENT_RESOLUTIONS: [(u16, u16); 15] = [
+    (640, 480), (800, 600), (1024, 768), (1280, 960), (1280, 1024), (1400, 1050), (1280, 768), (1280, 800),
+    (1440, 900), (1600, 1200), (1920, 1200), (1920, 1080), (1280, 720), (1024, 640), (1024, 576),
+];
+
+// old login 0x0004 (2.86 MakeReqConnect 0x1008e8a0): same 48-byte head as 0x0101 with the pc netmask at 13 and
+// gateway at 17, one 26-byte record (mac, keyword, projector ip), then a flat ext section (no item count) with
+// the client resolution items when record 11 asks. byte-same as windows vs PowerLite 4650
+pub fn auth_payload_old(
+    my_ip: Ipv4Addr,
+    proj_ip: Ipv4Addr,
+    mac: &[u8; 6],
+    keyword: Option<&str>,
+    caps: &ProjectorCaps,
+    netmask: Ipv4Addr,
+    gateway: Ipv4Addr,
+) -> Vec<u8> {
+    let mut ext = Vec::new();
+    if caps.client_resolution.first().is_some_and(|b| b & 1 == 1) {
+        let frame = (crate::STREAM_W as u16, crate::STREAM_H as u16);
+        let id = CLIENT_RESOLUTIONS.iter().position(|&r| r == frame).unwrap_or(2) as u8;
+        ext.extend_from_slice(&hex::decode("1100000000000000").unwrap());
+        ext.extend_from_slice(&hex::decode("0e00000001000000").unwrap());
+        ext.push(id);
+    }
+    // 1-byte head fields left as windows sent them (bytes 5..12 meaning unknown)
+    let mut head = hex::decode("0100000000_1c00000000000000_0000000000000000_020100_0004_0003_20200001ff00ff00ff00000810_000000_010c0000".replace('_', "").as_str()).unwrap();
+    head[1] = !ext.is_empty() as u8;
+    head[13..17].copy_from_slice(&netmask.octets());
+    head[17..21].copy_from_slice(&gateway.octets());
+    // bit 0 pause/resume, bit 1 audio; old path has no PicConAuth bit
+    head[23] = caps.connect_flags(true) & 3;
+    // 2.86 takes the first record 7 pair; its parameter is the login code (rate bits 2..4, 16-bit, stereo)
+    head[45] = caps.audio.first().map_or(0x0c, |&(_, p)| p & 0x1f);
+    let total = head.len() + 26 + if ext.is_empty() { 0 } else { 4 + ext.len() };
+    let mut p = eemp_header(my_ip, CMD_AUTH_OLD, total as u32);
+    p.extend_from_slice(&head);
+    p.extend_from_slice(mac);
+    let mut keyword_field = [0u8; 16];
+    if let Some(k) = keyword {
+        let b = k.as_bytes();
+        let n = b.len().min(16);
+        keyword_field[..n].copy_from_slice(&b[..n]);
+    }
+    p.extend_from_slice(&keyword_field);
+    p.extend_from_slice(&proj_ip.octets());
+    if !ext.is_empty() {
+        p.extend_from_slice(&(ext.len() as u32).to_le_bytes());
+        p.extend_from_slice(&ext);
+    }
+    p
+}
+
 // reply to projector heartbeat query 0x010E
 pub fn response_0x0108(my_ip: Ipv4Addr) -> Vec<u8> {
     let pcap_hex = concat!(
@@ -816,6 +920,8 @@ pub struct EpsonClient {
     // keep-alive clock: login time, then last control send once the first 0x000A went out
     keepalive_base: Instant,
     keepalive_started: bool,
+    // old dialect (0x0004 login): no 0x0108 status replies, no silent audio, 0x000A every 5 s
+    pub old_dialect: bool,
 }
 
 impl EpsonClient {
@@ -908,44 +1014,52 @@ impl EpsonClient {
         std::thread::sleep(Duration::from_millis(100));
 
         // ── 2. Authentication ────────────────────────────────────────────
-        logln!("[*]    Authenticating...");
+        let old = id.caps.old_dialect();
+        logln!("[*]    Authenticating ({})...", if old { "old login 0x0004: no record 10" } else { "login 0x0101" });
         let mut s_auth = open(proj_ip, PORT_CONTROL)?;
         let mut ctl = EempBuf::default();
-        let login = auth_payload(my_ip, proj_ip, &mac, &name, keyword, &id.caps);
+        let gateway = default_gateways().first().copied().unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let login_with = |k: Option<&str>| {
+            if old {
+                auth_payload_old(my_ip, proj_ip, &mac, k, &id.caps, local_netmask(my_ip), gateway)
+            } else {
+                auth_payload(my_ip, proj_ip, &mac, &name, k, &id.caps)
+            }
+        };
+        let login = login_with(keyword);
         match keyword {
             // log shows keyword field as zeros; real keyword never written down
             Some(k) => {
-                let shown = auth_payload(my_ip, proj_ip, &mac, &name, None, &id.caps);
-                logln!("[eemp] -> 0x0101 login with keyword ({} chars, redacted), {} bytes: {}", k.len(), login.len(), crate::log::hex(&shown));
+                let shown = login_with(None);
+                logln!("[eemp] -> login with keyword ({} chars, redacted), {} bytes: {}", k.len(), login.len(), crate::log::hex(&shown));
                 s_auth.write_all(&login)?;
             }
-            None => send(&mut s_auth, "0x0101 login", &login)?,
+            None => send(&mut s_auth, "login", &login)?,
         }
         if !fill(&mut s_auth, &mut ctl, Duration::from_secs(5)) {
             logln!("[*]    No auth reply (projector may be busy)");
         }
         let mut msgs = ctl.take();
-        // 0x0102 byte 5 bit 3: projector wants the 36-byte identifier on 3621 (AnalyzeEconData PJCON:0x7a14c).
-        // no 0x0102 seen: send it, as before
-        let identifier = msgs.iter().find(|(c, _)| *c == CMD_AUTH_OK).is_none_or(|(_, p)| p.get(5).is_some_and(|b| b & 8 != 0));
-        // 0x0102 = accepted (iProjection reads no status byte in it); 0x0103 = refused
+        // login reply flag bit 3: projector wants the 36-byte identifier on 3621 (NSC10 AnalyzeEconData PJCON:0x7a14c
+        // reads 0x0102 byte 5; the old path reads 0x0005 byte 0x26). no reply seen: send it, as before
+        let (ok_cmd, flag_at) = if old { (CMD_AUTH_OK_OLD, 0x26) } else { (CMD_AUTH_OK, 5) };
+        let identifier = msgs.iter().find(|(c, _)| *c == ok_cmd).is_none_or(|(_, p)| p.get(flag_at).is_some_and(|b| b & 8 != 0));
+        // 0x0102 / 0x0005 = accepted (iProjection reads no status byte in them)
         for (cmd, p) in &msgs {
             logln!("[+]    Auth reply cmd=0x{cmd:04x}, {} bytes", p.len() + 20);
-            if *cmd == CMD_AUTH_REJECT {
-                let word = |at: usize| p.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
-                let (category, cause) = (word(4), word(8));
-                logln!("[-]    Login refused (0x0103): category {category}, cause {cause}");
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, reject_reason(category, cause)));
+            if let Some(why) = refusal(*cmd, p) {
+                logln!("[-]    Login refused (0x{cmd:04x}): {why}");
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
             }
         }
 
         // iProjection starts its keep-alive clock when the login is accepted (e_cmd_started_session)
         let login_at = Instant::now();
 
-        // ── 3. Post-auth handshake: answer queries till 0x0110 ──────────
+        // ── 3. Post-auth handshake: answer queries till 0x0110 (new path only) ──
         logln!("[*]    Post-auth handshake...");
         let (mut ready, mut stream_go) = (false, false);
-        for _ in 0..10 {
+        for _ in 0..if old { 0 } else { 10 } {
             for cmd in answer_queries(&mut s_auth, my_ip, std::mem::take(&mut msgs))? {
                 match cmd {
                     CMD_STATUS_QUERY => logln!("[+]    Sent 0x0108 response"),
@@ -961,7 +1075,7 @@ impl EpsonClient {
         }
         if ready {
             logln!("[+]    Received 0x0110 'Ready to Stream'!");
-        } else {
+        } else if !old {
             logln!("[*]    No explicit ready signal, continuing...");
         }
 
@@ -977,11 +1091,20 @@ impl EpsonClient {
         logln!("[+]    Video and aux channels open (identifier sent: {identifier})");
 
         // ── 5. Wait for 0x0016 ───────────────────────────────────────────
-        logln!("[*] 3. Waiting for 0x0016 streaming signal...");
+        // old path waits only when record 8 has PauseAndResume (2.86 state 8), and keeps 0x000A going meanwhile
+        let wait_go = !old || id.caps.pause_and_resume();
+        logln!("[*] 3. Waiting for 0x0016 streaming signal: {wait_go}");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !stream_go {
+        while wait_go && !stream_go {
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || !fill(&mut s_auth, &mut ctl, left) {
+            if old && !left.is_zero() {
+                send(&mut s_auth, "0x000A keep-alive", &eemp_header(my_ip, CMD_KEEPALIVE, 0))?;
+            }
+            let chunk = if old { left.min(KEEPALIVE_EVERY_OLD) } else { left };
+            if left.is_zero() || !fill(&mut s_auth, &mut ctl, chunk) {
+                if old && Instant::now() < deadline {
+                    continue;
+                }
                 logln!("[*]    No 0x0016 received, continuing...");
                 break;
             }
@@ -992,11 +1115,12 @@ impl EpsonClient {
         }
 
         // ── 6. Warmup buffers ────────────────────────────────────────────
-        // windows' first audio packets: 165 ms, 60 ms, 40 ms (7276/2646/1764 bytes at 44100 B/s)
+        // windows' first audio packets: 165 ms, 60 ms, 40 ms (7276/2646/1764 bytes at 44100 B/s).
+        // 2.86 sends no audio until the sound driver has data, and a silent pc has none
         let audio = audio_format(&id.caps);
-        logln!("[*] 4. Sending warmup buffers ({audio:?}, {} B/s, silence byte 0x{:02x})...", audio.bytes_per_sec(), audio.silence());
-        for ms in [165, 60, 40] {
-            s_aux.write_all(&audio_packet(&audio, audio.bytes_for_ms(ms)))?;
+        logln!("[*] 4. Sending warmup buffers ({audio:?}, {} B/s, silence byte 0x{:02x}): {}", audio.bytes_per_sec(), audio.silence(), !old);
+        for ms in if old { &[][..] } else { &[165, 60, 40][..] } {
+            s_aux.write_all(&audio_packet(&audio, audio.bytes_for_ms(*ms)))?;
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -1015,6 +1139,7 @@ impl EpsonClient {
             ctl,
             keepalive_base: login_at,
             keepalive_started: false,
+            old_dialect: old,
         })
     }
 
@@ -1061,7 +1186,8 @@ impl EpsonClient {
             self.sent_control();
         }
         answer_queries(&mut self.s_auth, self.my_ip, msgs)?;
-        if self.keepalive_base.elapsed() >= KEEPALIVE_EVERY {
+        let every = if self.old_dialect { KEEPALIVE_EVERY_OLD } else { KEEPALIVE_EVERY };
+        if self.keepalive_base.elapsed() >= every {
             send(&mut self.s_auth, "0x000A keep-alive", &eemp_header(self.my_ip, CMD_KEEPALIVE, 0))?;
             self.keepalive_started = true;
             self.keepalive_base = Instant::now();
@@ -1083,12 +1209,33 @@ impl EpsonClient {
         Ok(())
     }
 
-    // 100 ms of silence on the audio channel: 60 ms + 40 ms packets, like windows (2646 + 1764 at 44100 B/s)
+    // 100 ms of silence on the audio channel: 60 ms + 40 ms packets, like windows (2646 + 1764 at 44100 B/s).
+    // none on the old path, like 2.86 with a silent pc
     pub fn send_audio_slice(&mut self) -> io::Result<()> {
+        if self.old_dialect {
+            return Ok(());
+        }
         for ms in [60, 40] {
             self.s_aux.write_all(&audio_packet(&self.audio, self.audio.bytes_for_ms(ms)))?;
         }
         Ok(())
+    }
+}
+
+// why a control message ends the login or session, none = it does not. 0x0103 / 0x0111 (new path),
+// 0x0008 / 0x0009 / 0x000D (old path, 2.86 CEconProjectionClientNSC); category u32 @4, cause u32 @8
+fn refusal(cmd: u32, p: &[u8]) -> Option<String> {
+    let word = |at: usize| p.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    match cmd {
+        CMD_AUTH_REJECT => Some(reject_reason(word(4), word(8))),
+        CMD_DISCONNECT_CLIENT | CMD_PICTURE_STOP => Some(format!(
+            "The projector ended the connection (category {}, cause {}). Another device may be presenting.",
+            word(4),
+            word(8)
+        )),
+        CMD_INTERRUPTED => Some("Another computer took over the projector.".into()),
+        CMD_CLIENT_ERROR => Some("The projector refused the connection. If it shows a Projector Keyword, enter it.".into()),
+        _ => None,
     }
 }
 

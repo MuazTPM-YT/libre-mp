@@ -2,7 +2,7 @@
 
 use std::net::Ipv4Addr;
 use libremp_core::protocol::{
-    auth_payload, parse_registration_response, registration_payload, reject_reason, response_0x0108, MultiPc,
+    auth_payload, auth_payload_old, parse_registration_response, registration_payload, reject_reason, response_0x0108, MultiPc,
     ProjectorCaps,
 };
 
@@ -242,4 +242,47 @@ fn connect_flags_follow_record_8() {
     assert_eq!(ProjectorCaps::parse(&unhex(EBC_CAPS)).connect_flags(true), 0x03);
     assert_eq!(ProjectorCaps::parse(&unhex(EBC_CAPS)).connect_flags(false), 0x01);
     assert_eq!(ProjectorCaps::default().connect_flags(true), 0x0b, "no record 8: RESEARCHLAB's value");
+}
+
+// ── old dialect: windows EasyMP vs Epson PowerLite 4650 (PR #5 capture, not in repo) ──
+
+const OLD_IP: Ipv4Addr = Ipv4Addr::new(10, 240, 62, 181);
+const OLD_PROJ: Ipv4Addr = Ipv4Addr::new(10, 240, 61, 255);
+const OLD_MAC: [u8; 6] = [0xb0, 0xe8, 0x92, 0xfd, 0xaf, 0xd4];
+
+/// PowerLite 4650 -> client, cmd 0x0015: platform 9, record 8 0x9f 03 00 08, record 11 01 02 0d 0e, no record 10.
+const OLD_CAPS: &str = "45454d50303130300af03eb515000000b9000000b0e892fdafd40000000000000000000000000000000000000000009b0000010409000000020650423030000003060004000300000406020000040003055807090800000010001000200020009002a00100000000070b0800000008000800100010009002a00100000000070d0800000008000800100010009002a0010000000000000800000008000800100010009002a00100000000060400000000070a0100010c00000000000008089f030008000000000b040001020d0e";
+
+/// Client -> PowerLite 4650, the old login 0x0004 (20 header + 95 payload). PC netmask 255.255.0.0, gateway 10.240.1.1.
+const OLD_AUTH: &str = "45454d50303130300af03eb5040000005f00000001010000001c00000000000000ffff00000af001010201030004000320200001ff00ff00ff00000810000000010c0000b0e892fdafd4000000000000000000000000000000000af03dff1100000011000000000000000e0000000100000002";
+
+fn old_caps() -> ProjectorCaps {
+    parse_registration_response(&unhex(OLD_CAPS)).caps
+}
+
+// no record 10 = old dialect (EasyMP 2.86 path); RESEARCHLAB and EBC0E9E5 send record 10
+#[test]
+fn dialect_follows_record_10() {
+    assert!(old_caps().old_dialect());
+    assert!(!researchlab_caps().old_dialect());
+    assert!(!ProjectorCaps::parse(&unhex(EBC_CAPS)).old_dialect());
+    assert!(!ProjectorCaps::default().old_dialect(), "no capabilities at all: keep the tested new login");
+}
+
+#[test]
+fn old_login_matches_capture_byte_for_byte() {
+    let mask = Ipv4Addr::new(255, 255, 0, 0);
+    let gw = Ipv4Addr::new(10, 240, 1, 1);
+    assert_eq!(auth_payload_old(OLD_IP, OLD_PROJ, &OLD_MAC, None, &old_caps(), mask, gw), unhex(OLD_AUTH));
+    let keyed = auth_payload_old(OLD_IP, OLD_PROJ, &OLD_MAC, Some("2270"), &old_caps(), mask, gw);
+    assert_eq!(&keyed[74..78], b"2270", "keyword after the mac");
+}
+
+// no record 11 resolution bit: no ext items, byte 1 = 0
+#[test]
+fn old_login_without_client_resolution_has_no_ext() {
+    let caps = ProjectorCaps { flags: vec![0x9f, 0x03, 0x00, 0x08], ..Default::default() };
+    let p = auth_payload_old(OLD_IP, OLD_PROJ, &OLD_MAC, None, &caps, Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED);
+    assert_eq!(p.len(), 20 + 48 + 26);
+    assert_eq!(p[21], 0);
 }
