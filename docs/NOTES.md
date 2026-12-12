@@ -20,8 +20,21 @@ Ground truth is a Windows iProjection session capture: `git show b1a85c2:test.pc
 - **Login fields from the projector.** Items `0x0F` (max users), `0x0D` (Multi-PC protocol version, only when the
   projector's record 10 has the moderator bit) and `0x26` (deliver/thumbnail) come from capability record 10, as in
   iProjection (`docs/IPROJECTION_RE.md` §3c). A wrong version makes the projector answer `0x0103`, category 4, cause 8.
-- **Login refusal (`0x0103`).** Category and cause are u32 at payload 4 and 8. LibreMP stops and shows the reason.
-- **Login reply (`0x0102`).** Byte 51 (payload offset 30) is `0` on success. A non-zero value means refused: a wrong or missing keyword, or another device presenting. A refusal ends the cast at once. Retrying cannot fix it.
+- **Login refusal (`0x0103`).** Category and cause are u32 at payload 4 and 8. LibreMP stops and shows the reason in
+  words (iProjection's category/cause table, `reject_reason`). Only category 4 cause 3 (keyword wrong or missing) and
+  the old path's `0x000D` are kind `rejected`, and the app offers **Enter Keyword…**. Every other cause (too many
+  computers, mirroring, mode, version) is kind `refused`, and the app offers **Try Again**. Retrying the same login
+  cannot fix a refusal, so the cast ends at once.
+- **Login reply (`0x0102`).** iProjection reads no status byte in it (`docs/IPROJECTION_RE.md` §3e). Byte 4 is the
+  keep-alive mode. Byte 5 bit 3 asks for the 36-byte identifier on 3621; LibreMP sends it only then (and when no reply
+  came, as before).
+- **Two login dialects.** A projector that sends capability record 10 (MultiPC) gets the NSC10 login `0x0101`. One
+  without it gets the EasyMP 2.86 login `0x0004` / reply `0x0005`: no `0x010E` / `0x0108` / `0x0110`, no audio, a
+  keep-alive every 5 s, and a wait for `0x0016` only when record 8 has pause/resume. A projector with no capabilities at
+  all keeps `0x0101`. The rule is inferred from four projectors, so **Settings → Projector type** (Automatic / Newer /
+  Older) can force either login. The CLI always uses Automatic.
+- **During a cast.** `0x0016` u32 @4 = 1 pauses (LibreMP stops sending and sends a whole frame on resume), 0 or 3
+  resumes. `0x0008`, `0x0009`, `0x000D`, `0x0103`, `0x0105`, `0x0107` and `0x0111` end the session with a reason.
 - **After login.** The projector sends status queries (`0x010E`). We must answer with `0x0108`, or the projector resets the session after about 50 s. `0x0110` means "ready to stream". `0x0016` arrives after the video channels open.
 - **Heartbeat reads are non-blocking.** On Windows, a socket read that times out leaves the socket in an undefined state. So `EpsonClient::service_control` switches to non-blocking and reads everything waiting.
 - **Message framing.** TCP can split one EEMP message over two reads or join several in one. `EempBuf` keeps the partial tail until the rest arrives, so no `0x010E` query is lost. A length above 64 KB is treated as junk, and the buffer looks for the next `EEMP0100`.
@@ -56,9 +69,11 @@ Ground truth is a Windows iProjection session capture: `git show b1a85c2:test.pc
 Checked against `windows_perfect_stream.bin`: the reassembled video channel of the Windows session, 106 blocks. `core/tests/frame_builder.rs` rebuilds **all 105 JPEG blocks byte for byte**.
 
 - **Block header.** `EPRD0600` + sender IP + msg id (0) + size. The META block's size is little-endian. The JPEG block's size is big-endian.
-- **META.** A 46-byte display config. Windows sends it once, as the first block. We send it with every whole frame. This was proven on hardware by the old template, and the projector accepts it.
+- **META.** A display config block. As in iProjection (`docs/IPROJECTION_RE.md` §3e), LibreMP sends it only when
+  record 8 byte 0 bit 1 is set, only at the start and when the PC screen size changes. The 46-byte `0xCC` form goes when
+  record 8 byte 3 bit 2 is set, else the 24-byte `0xC8` form (`protocol::meta_block`).
   - Fields (big-endian `u16`): bytes 4–7 are the frame size (1024×768), bytes 24–27 are the PC screen (1600×900), and bytes 28–35 are the picture box (0, 96, 1024, 576).
-  - We send Windows' bytes unchanged. On RESEARCHLAB, changing the PC size or the box had no visible effect (grid and circle tests), except that 1920×1080 looked worse.
+  - LibreMP fills in the real PC screen size and its own picture box (`capture::fit_rect`). On RESEARCHLAB, changing the PC size or the box had no visible effect (grid and circle tests).
 - **Picture size limit.** The projector reports 1024×768 as its frame size (`0x0015`, tag 3), and Windows sends 1024×768. A 1280×800 frame (auth bytes and META changed to match) connected, but the projector showed nothing. So 1024×768 is the limit.
 - **How RESEARCHLAB shows a frame** (grid photo and circle test, 2026-10-01):
   - It shows the whole 1024×768 frame, not just the META box. It cuts about 5.5% off every edge (overscan), so only about (56, 42, 912, 684) is visible.
@@ -76,6 +91,8 @@ Checked against `windows_perfect_stream.bin`: the reassembled video channel of t
 - Compare each new frame with the last one sent, on a 32 px grid.
 - Changed cells in a row form runs. A run with the same columns as the run above it extends that area downward.
 - More than 64 areas: send the whole frame (noise, a video playing). More than 8 areas: greedily merge the pair whose union wastes the least area, until 8 are left. More than 60 % of the screen: send the whole frame.
+- Grow each area like iProjection (`send_tiles`): +16 px on every side, start floored to 16, size rounded up to 16
+  with a 48 minimum, kept inside the frame. JPEG edges then sit on unchanged pixels, so no seam shows.
 - Cut each area into tiles of at most 624×416, or smaller if the projector's encoding record says so. Whole frames are cut the same way, which gives Windows' four tiles. Tiles encode in parallel. Every tile is JPEG quality 90 (4:2:0). There is no size budget. Old code squeezed each tile into Windows' byte sizes, which dropped busy tiles to very low quality. Large frames just send slower. The projector took 413 KB noise frames at about 12 fps.
 - No change: send nothing, but keep the heartbeat and audio going. Every 1 s, send the whole frame anyway, so any lost part heals.
 - Fallback: `LIBREMP_FULL_FRAMES=1` or `--full-frames` sends whole frames every time.
@@ -137,6 +154,10 @@ Checked against `windows_perfect_stream.bin`: the reassembled video channel of t
 
 - `<config dir>/libremp/projectors.json` (mode 0600) holds the name, SSID and last IP.
 - Wi-Fi passwords go to the OS keychain (`keyring`, service `LibreMP`, keyed by SSID or name).
+- The list itself is keyed by SSID, or `name@ip` for a LAN projector with no SSID (`SavedProjector::id`). So two
+  projectors of one model in two rooms keep two entries. A LAN projector that gets a new IP is saved as a new entry.
+- **Forget** asks first, because it also deletes the keychain password. The keychain entry stays while another saved
+  entry still uses the same key.
 - Old files with plain `psk` fields are moved into the keychain when loaded. If the keychain is unavailable, the file is left as it is, so no password is lost.
 
 ## Linux distros (`scripts/install-linux.sh`, CI job `linux-distros`)

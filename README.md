@@ -50,9 +50,12 @@ Background notes on the protocol and design decisions are in [`docs/NOTES.md`](d
 - **Keychain (Linux only)** — a Secret Service provider (GNOME Keyring or KWallet). Without one, projectors are still saved, but their passwords are not.
 
 ### Projector Keyword
-Some projectors show a 4-digit **Projector Keyword** on screen. When the projector refuses the login, the app shows **Enter Keyword…**. In the CLI, pass `--keyword 1234`.
+Some projectors show a 4-digit **Projector Keyword** on screen. When the projector says the keyword is wrong or missing, the app shows **Enter Keyword…**. For other refusals (for example, too many computers connected) it shows the reason and **Try Again**. In the CLI, pass `--keyword 1234`.
 
 The keyword goes as 4 ASCII digits into the 16-byte field right after the MAC in the `0x0101` login packet. This matches Rhino Security Labs' working EasyMP PIN tool, which puts the PIN in the same place. Our own packet capture came from a projector with the keyword switched off, so this path has not yet run against real keyword-protected hardware. If it fails on your projector, capture Epson iProjection connecting to it and compare the `0x0101` packet with `core/tests/handshake_snapshot.rs`. Switching the keyword off in the projector's network menu always works.
+
+### Projector type
+Epson projectors use one of two login dialects: the newer one (iProjection, `0x0101`) or the older one (EasyMP Network Projection, `0x0004`). LibreMP picks it from what the projector reports. If casting fails on an older projector, open **Settings → Projector type** and pick **Older** (or **Newer** for the other way round). Keep **Automatic** otherwise. The CLI always picks automatically.
 
 ### Logs
 Each start writes a log to `~/.local/state/libremp/logs/` (macOS `~/Library/Logs/LibreMP`, Windows `%LOCALAPPDATA%\LibreMP\logs`). Only your user can read it. If a projector does not work, send that file. Passwords and keywords are never written to it.

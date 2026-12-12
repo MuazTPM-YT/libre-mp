@@ -83,3 +83,31 @@ Both themes use the same token names. Values are Apple system colours, adjusted 
 - **Toasts** stay, but only for things that happen out of view: "Casting stopped" and "saved without password". The status card covers the rest.
 - **Camera through Rust**, not `getUserMedia`. The webview camera crashes WebKitGTK on Linux.
 - **No animation library.** CSS transitions cover every case here. Nothing is gesture-driven, so there is no need for springs.
+
+## 6. Second pass (2026-12-12)
+
+Method: the same mocked backend, every state in light and dark, plus worst-case data (32-byte SSIDs, emoji names, two
+projectors with one model name, a long refusal text, 60 networks, 200% zoom). Reviewed with Emil Kowalski's rules,
+Apple's design guidance, a break-the-UI pass, and a keyboard and screen-reader read of the code.
+
+| Before | After | Why |
+| --- | --- | --- |
+| A saved EB-536Wi hid every other EB-536Wi nearby | Nearby rows hide by saved IP or SSID only | One model name sits in many rooms |
+| Two LAN projectors of one model shared one saved slot | Saved list keyed by `name@ip` when there is no SSID | The second one replaced the first |
+| **Enter Keyword…** for every refusal | Only for "keyword wrong or missing"; else the reason and **Try Again** | A keyword cannot fix "too many computers" |
+| Error under the generic "Connect to a Projector" title, **Scan QR Code** still the main button | "Could not connect to X", the fix (**Try Again** / **Enter Keyword…**) is the main button | The next step comes first |
+| A dropped cast read "Connecting to X" | "Reconnecting to X" until it casts again | Says what really happens |
+| Cancel greyed out while joining Wi-Fi, no reason | The status line says the step cannot be cancelled | A disabled control needs a reason |
+| Wrong Wi-Fi password: error in the sheet and on the card, sheet text generic | Once, in the sheet, with the OS's reason | One message, the real one |
+| Search with no match: "No projectors found. Scan the QR code instead." | "No projectors match “…”." | The list is filtered, not empty |
+| **Forget** deleted at once, keychain password too | A sheet asks first; Cancel has focus | Cannot be undone |
+| No camera: empty black box, small error under it | The error sits inside the camera frame | Uses the space that is there |
+| Whole status card was one live region | One hidden status line; errors use `role="alert"` | A screen reader read every button on each change |
+| Appearance radios: three Tab stops, no arrow keys | One Tab stop per group, arrows move the choice | WAI-ARIA radio pattern |
+| Two rows both labelled "Connect to EB-536Wi" | Labels add the IP or SSID | Screen readers can tell them apart |
+
+New: **Settings → Projector type** (Automatic / Newer / Older), to force the login dialect.
+
+Held up and kept: 200% zoom reflow, long and emoji names, dark mode, sheet focus trap and Esc, reduced motion and
+more contrast, press feedback, hover only on fine pointers. The window is a fixed 920×760, so narrow-width cases
+cannot happen in the app.

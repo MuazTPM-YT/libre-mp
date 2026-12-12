@@ -287,6 +287,9 @@ O = Observed in code, I = Inferred, U = Unknown.
   "version byte" is this ID, so it cannot pick the dialect.
 - I: record 10 (MultiPC) marks NSC10: RESEARCHLAB, EBC0E9E5 and EB-536Wi send it and take 0x0101;
   PowerLite 4650 does not, and takes 0x0004. LibreMP uses this rule.
+  Because it is inferred, Settings → Projector type (Automatic / Newer / Older) can override it (2026-12-12).
+- I: only 0x0103 category 4 cause 3 and 0x000D can be fixed by a keyword. LibreMP offers the keyword sheet for
+  those two only; other causes show the reason and Try Again (2026-12-12).
 
 **Picture**
 - O: META (`CProjectorNetwork::ChangeConfiguration` PJCON:0xed64) goes only when record 8 byte 0 bit 1
