@@ -119,3 +119,21 @@ fn save_replaces_loose_perms_atomically() {
     assert_eq!(SavedProjectors::load_from(&path).unwrap().projectors.len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// two lan projectors, same model name, different rooms: both kept, forget drops only one
+#[test]
+fn same_name_lan_projectors_kept_apart() {
+    let mut a = sample("");
+    a.name = "EB-536Wi".into();
+    a.last_ip = "10.20.130.17".into();
+    let mut b = a.clone();
+    b.last_ip = "10.20.130.241".into();
+    let mut store = SavedProjectors::default();
+    store.upsert(a.clone());
+    store.upsert(b.clone());
+    assert_eq!(store.projectors.len(), 2);
+    assert_ne!(a.id(), b.id());
+    store.remove(&a.id());
+    assert_eq!(store.projectors.len(), 1);
+    assert_eq!(store.projectors[0].last_ip, "10.20.130.241");
+}

@@ -25,6 +25,15 @@ impl SavedProjector {
     pub fn key(&self) -> &str {
         if self.ssid.is_empty() { &self.name } else { &self.ssid }
     }
+
+    // list identity: ssid, or name@ip for a lan projector, so two of one model in two rooms stay apart
+    pub fn id(&self) -> String {
+        match (self.ssid.is_empty(), self.last_ip.is_empty()) {
+            (false, _) => self.ssid.clone(),
+            (true, true) => self.name.clone(),
+            (true, false) => format!("{}@{}", self.name, self.last_ip),
+        }
+    }
 }
 
 // whole saved list, newest first
@@ -66,15 +75,15 @@ impl SavedProjectors {
         write_private(path, json.as_bytes())
     }
 
-    // add or replace by key, put it first (most recent)
+    // add or replace by id, put it first (most recent)
     pub fn upsert(&mut self, p: SavedProjector) {
-        self.projectors.retain(|e| e.key() != p.key());
+        self.projectors.retain(|e| e.id() != p.id());
         self.projectors.insert(0, p);
     }
 
-    // drop by key
+    // drop by id
     pub fn remove(&mut self, key: &str) {
-        self.projectors.retain(|p| p.key() != key);
+        self.projectors.retain(|p| p.id() != key);
     }
 
     // find by exact ssid

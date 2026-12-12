@@ -30,6 +30,7 @@ interface FoundProjector {
 }
 
 interface SavedProjector {
+  key: string;
   name: string;
   ssid: string;
   ip: string;
@@ -332,7 +333,7 @@ function App() {
 
   const forget = async (p: SavedProjector) => {
     try {
-      await invoke('forget_projector', { key: p.ssid || p.name });
+      await invoke('forget_projector', { key: p.key });
     } catch (e) {
       notify(errText(e), 'error');
     }
@@ -528,7 +529,7 @@ function App() {
                 {savedRows.map((p) => {
                   const name = p.name || projName(p.ssid);
                   return (
-                    <div className="lm-row" key={p.ssid || p.name}>
+                    <div className="lm-row" key={p.key}>
                       <span className="lm-tile projector" aria-hidden="true">
                         <Projector size={17} />
                       </span>

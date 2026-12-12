@@ -226,6 +226,8 @@ fn camera_stop(state: State<'_, AppState>) {
 // saved projector as ui sees it. password stays in keychain
 #[derive(Debug, Serialize)]
 pub struct SavedProjectorDto {
+    // list id, what forget_projector takes
+    pub key: String,
     pub name: String,
     pub ssid: String,
     pub ip: String,
@@ -235,7 +237,7 @@ pub struct SavedProjectorDto {
 #[tauri::command]
 async fn list_saved_projectors() -> Result<Vec<SavedProjectorDto>, String> {
     let store = blocking(SavedProjectors::load).await?;
-    Ok(store.projectors.into_iter().map(|p| SavedProjectorDto { name: p.name, ssid: p.ssid, ip: p.last_ip }).collect())
+    Ok(store.projectors.into_iter().map(|p| SavedProjectorDto { key: p.id(), name: p.name, ssid: p.ssid, ip: p.last_ip }).collect())
 }
 
 // remember projector; password into keychain. err = saved, but password not kept
@@ -260,8 +262,12 @@ async fn forget_projector(key: String) -> Result<(), String> {
     blocking(move || {
         let mut store = SavedProjectors::load();
         logln!("[ui] forget projector {key:?}");
+        let password_key = store.projectors.iter().find(|p| p.id() == key).map(|p| p.key().to_string());
         store.remove(&key);
-        config::forget_password(&key);
+        // keychain slot is per ssid or name: keep it while another saved entry still uses it
+        if let Some(k) = password_key.filter(|k| !store.projectors.iter().any(|p| p.key() == k)) {
+            config::forget_password(&k);
+        }
         store.save().map_err(|e| format!("Could not update saved projectors: {e}"))
     })
     .await?
