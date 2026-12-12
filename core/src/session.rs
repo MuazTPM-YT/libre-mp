@@ -403,6 +403,45 @@ fn split_tile(r: &Rect, (max_w, max_h): (u16, u16)) -> Vec<Rect> {
 mod tests {
     use super::*;
 
+    // speed base for perf work: 1080p bgra in, scale + diff + jpeg per frame. run:
+    // cargo test -p libremp-core --release frame_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn frame_cost() {
+        let (sw, sh) = (1920u32, 1080u32);
+        let mut src: Vec<u8> = (0..sw * sh * 4).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let whole = split_tile(&Rect { x: 0, y: 0, w: STREAM_W as u16, h: STREAM_H as u16 }, MAX_TILE);
+        let mut prev = capture::fit_bgra_to_rgb(&src, sw, sh);
+        let n = 48u32;
+        let (mut scale, mut diff, mut full, mut part) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        for f in 0..n as usize {
+            // typing-sized change: one 200x40 box moves each frame
+            for y in 500..540 {
+                let at = (y * sw as usize + (f * 30) % 1700) * 4;
+                src[at..at + 800].iter_mut().for_each(|b| *b = b.wrapping_add(97));
+            }
+            let t = Instant::now();
+            let cur = capture::fit_bgra_to_rgb(&src, sw, sh);
+            scale += t.elapsed();
+            let t = Instant::now();
+            let rects = dirty_rects(&prev, &cur, MAX_TILE);
+            diff += t.elapsed();
+            let t = Instant::now();
+            assert!(encode_all(&cur, &whole).iter().all(|j| j.len() > 1000), "jpeg came out empty");
+            full += t.elapsed();
+            let t = Instant::now();
+            encode_all(&cur, &rects.unwrap_or_default());
+            part += t.elapsed();
+            prev = cur;
+        }
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0 / n as f64;
+        let per_frame = ms(scale) + ms(diff) + ms(part);
+        println!(
+            "frame_cost 1920x1080: scale {:.2} ms, diff {:.2} ms, full jpeg {:.2} ms, part jpeg {:.2} ms; partial frame {:.2} ms = {:.0} fps max",
+            ms(scale), ms(diff), ms(full), ms(part), per_frame, 1000.0 / per_frame
+        );
+    }
+
     fn blank() -> Vec<u8> {
         vec![0u8; (STREAM_W * STREAM_H * 3) as usize]
     }
