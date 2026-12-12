@@ -31,6 +31,8 @@ const CMD_AUTH_OK: u32 = 0x0102;
 const CMD_AUTH_REJECT: u32 = 0x0103;
 const CMD_DISCONNECT: u32 = 0x0104;
 const CMD_DISCONNECT_OK: u32 = 0x0105;
+// projector terminated the session (e_cmd_terminate)
+const CMD_TERMINATED: u32 = 0x0107;
 const CMD_STATUS_QUERY: u32 = 0x010E;
 const CMD_READY: u32 = 0x0110;
 const CMD_STREAM_GO: u32 = 0x0016;
@@ -922,6 +924,8 @@ pub struct EpsonClient {
     keepalive_started: bool,
     // old dialect (0x0004 login): no 0x0108 status replies, no silent audio, 0x000A every 5 s
     pub old_dialect: bool,
+    // projector paused the picture (0x0016 cmd 1) till it resumes (cmd 0 or 3)
+    pub paused: bool,
 }
 
 impl EpsonClient {
@@ -1140,6 +1144,7 @@ impl EpsonClient {
             keepalive_base: login_at,
             keepalive_started: false,
             old_dialect: old,
+            paused: false,
         })
     }
 
@@ -1182,6 +1187,17 @@ impl EpsonClient {
         self.s_auth.set_nonblocking(false)?;
         read?;
         let msgs = self.ctl.take();
+        for (cmd, p) in &msgs {
+            let ended = matches!(*cmd, CMD_DISCONNECT_OK | CMD_TERMINATED).then(|| "The projector ended the session.".to_string());
+            if let Some(why) = refusal(*cmd, p).or(ended) {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, why));
+            }
+            // 0x0016 u32 @4: 1 = pause, 0 / 3 = resume (CEconProjectionClient 0x0016 handler)
+            if *cmd == CMD_STREAM_GO {
+                self.paused = p.get(4..8) == Some(&[1, 0, 0, 0][..]);
+                logln!("[*] Projector {} the picture", if self.paused { "paused" } else { "resumed" });
+            }
+        }
         if msgs.iter().any(|(c, _)| *c == CMD_STATUS_QUERY) {
             self.sent_control();
         }

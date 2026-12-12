@@ -227,6 +227,13 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
                 last_audio += AUDIO_SLICE;
             }
 
+            // paused: keep the session, send no picture; whole frame again on resume
+            if client.paused {
+                prev = None;
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+
             let Some(screen) = grabber.grab() else {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;

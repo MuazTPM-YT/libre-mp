@@ -53,16 +53,21 @@ struct Seen {
     cmds: Vec<u32>,
     // 36-byte identifiers seen on 3621
     identifiers: usize,
+    // pause test: no video while paused; video bytes at resume
+    paused_quiet: Option<bool>,
+    resumed_at: usize,
 }
 
 // how the fake behaves. refuse = 0x0103 (new) or 0x000D (old); keepalive = two-way keep-alive flag;
-// ident = login reply asks for the 3621 identifier; old = no record 10, so the 0x0004 login (PowerLite 4650)
+// ident = login reply asks for the 3621 identifier; old = no record 10, so the 0x0004 login (PowerLite 4650);
+// pause_then_end = 0x0016 pause, resume, then 0x0008 ends the session
 #[derive(Default, Clone, Copy)]
 struct Fake {
     refuse: bool,
     keepalive: bool,
     ident: bool,
     old: bool,
+    pause_then_end: bool,
 }
 
 // 0x0015 payload: mac, zero head to 26, root record (type 0, u16 le length, 1 byte), then children:
@@ -144,6 +149,21 @@ fn fake_projector(f: Fake) -> Arc<Mutex<Seen>> {
         }
         thread::sleep(Duration::from_millis(800));
         auth.write_all(&eemp(0x0016, &[])).unwrap();
+        if f.pause_then_end {
+            // 0x0016: u32 @4, 1 = pause, 0 = resume; 0x0008: category @4, cause @8
+            thread::sleep(Duration::from_millis(1500));
+            auth.write_all(&eemp(0x0016, &[0, 0, 0, 0, 1, 0, 0, 0])).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            let before = s.lock().unwrap().video.len();
+            thread::sleep(Duration::from_millis(1000));
+            let mut st = s.lock().unwrap();
+            st.paused_quiet = Some(st.video.len() == before);
+            st.resumed_at = st.video.len();
+            drop(st);
+            auth.write_all(&eemp(0x0016, &[0; 8])).unwrap();
+            thread::sleep(Duration::from_millis(1000));
+            auth.write_all(&eemp(0x0008, &[0, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0])).unwrap();
+        }
         // count 0x000A till goodbye 0x0104
         let mut seen = Vec::new();
         let mut buf = [0u8; 4096];
@@ -374,6 +394,31 @@ fn fake_projector_session() {
     let b = blocks(&seen.video);
     assert!(b.len() > 3 && b[0].0, "video flows, first block has META: {b:?}");
     drop(seen);
+
+    // projector pauses (no video), resumes (whole frame first), then ends the session with 0x0008
+    let seen = fake_projector(Fake { pause_then_end: true, ..Fake::default() });
+    let running = Arc::new(AtomicBool::new(true));
+    let r = running.clone();
+    let caster = thread::spawn(move || {
+        let opts = CastOptions { projector_ip: Some(LOCAL), give_up_after: Some(1), ..Default::default() };
+        let mut ended = None;
+        let result = run_with(&opts, &mut MovingSquare(0), &r, &mut |e| {
+            if let CastEvent::Reconnecting { reason } = e {
+                ended = Some(reason);
+                r.store(false, Ordering::Relaxed);
+            }
+        });
+        (result, ended)
+    });
+    let (result, ended) = caster.join().unwrap();
+    assert_eq!(result, Ok(()));
+    assert!(ended.as_deref().is_some_and(|r| r.contains("ended the connection")), "0x0008 ends the stream: {ended:?}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.paused_quiet, Some(true), "no video while paused");
+    let after = blocks(&seen.video[seen.resumed_at..]);
+    assert_eq!(after.first().map(|b| b.2), Some(1024 * 768), "whole frame first after resume: {after:?}");
+    drop(seen);
+    thread::sleep(Duration::from_millis(300));
 
     // old dialect refusal: 0x000D
     let _seen = fake_projector(Fake { old: true, refuse: true, ..Fake::default() });
