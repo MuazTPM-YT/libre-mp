@@ -489,7 +489,15 @@ function App() {
 
       <main className="lm-main">
         <div className="lm-column">
-          <section className="lm-status" aria-live="polite">
+          <section className="lm-status">
+            {/* one short line for screen readers; errors speak through the callout's role=alert */}
+            <p className="lm-sr" aria-live="polite">
+              {status.kind === 'casting'
+                ? `Casting to ${status.target.name}.`
+                : status.kind === 'working'
+                  ? `${status.reconnecting ? 'Reconnecting' : 'Connecting'} to ${status.target.name}. ${status.detail}`
+                  : ''}
+            </p>
             {status.kind === 'casting' ? (
               <>
                 <div className="lm-status-head">
