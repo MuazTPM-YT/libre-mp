@@ -43,7 +43,8 @@ type CastEvent =
 
 interface CastEnd {
   id: number;
-  error: { kind: 'capture' | 'rejected' | 'unreachable'; message: string } | null;
+  // rejected = keyword may fix it; refused = other refusal (busy, mode, version)
+  error: { kind: 'capture' | 'rejected' | 'refused' | 'unreachable'; message: string } | null;
 }
 
 // everything one connect needs

@@ -1053,7 +1053,8 @@ impl EpsonClient {
             logln!("[+]    Auth reply cmd=0x{cmd:04x}, {} bytes", p.len() + 20);
             if let Some(why) = refusal(*cmd, p) {
                 logln!("[-]    Login refused (0x{cmd:04x}): {why}");
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+                let keyword = keyword_refusal(*cmd, p);
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, Refusal { keyword, why }));
             }
         }
 
@@ -1253,6 +1254,26 @@ fn refusal(cmd: u32, p: &[u8]) -> Option<String> {
         CMD_CLIENT_ERROR => Some("The projector refused the connection. If it shows a Projector Keyword, enter it.".into()),
         _ => None,
     }
+}
+
+// login refused. keyword = a Projector Keyword may fix it (0x0103 category 4 cause 3, or old-path 0x000D)
+#[derive(Debug)]
+pub struct Refusal {
+    pub keyword: bool,
+    pub why: String,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+fn keyword_refusal(cmd: u32, p: &[u8]) -> bool {
+    let word = |at: usize| p.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    cmd == CMD_CLIENT_ERROR || (cmd == CMD_AUTH_REJECT && (word(4), word(8)) == (4, 3))
 }
 
 // words for a 0x0103 refusal; category/cause table from iProjection (PJCON FUN_1802342d0 + EMP_MPP ErrorCode)

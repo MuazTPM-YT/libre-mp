@@ -60,10 +60,11 @@ struct Seen {
 
 // how the fake behaves. refuse = 0x0103 (new) or 0x000D (old); keepalive = two-way keep-alive flag;
 // ident = login reply asks for the 3621 identifier; old = no record 10, so the 0x0004 login (PowerLite 4650);
-// pause_then_end = 0x0016 pause, resume, then 0x0008 ends the session
+// pause_then_end = 0x0016 pause, resume, then 0x0008 ends the session; busy = refuse with cause 1, not 3 (keyword)
 #[derive(Default, Clone, Copy)]
 struct Fake {
     refuse: bool,
+    busy: bool,
     keepalive: bool,
     ident: bool,
     old: bool,
@@ -132,7 +133,7 @@ fn fake_projector(f: Fake) -> Arc<Mutex<Seen>> {
             if f.refuse {
                 let mut refuse = vec![0u8; 12];
                 refuse[4] = 4;
-                refuse[8] = 3;
+                refuse[8] = if f.busy { 1 } else { 3 };
                 auth.write_all(&eemp(0x0103, &refuse)).unwrap();
                 done.store(true, Ordering::Relaxed);
                 return;
@@ -367,6 +368,15 @@ fn fake_projector_session() {
     let opts = CastOptions { projector_ip: Some(LOCAL), give_up_after: Some(3), ..Default::default() };
     let err = run_with(&opts, &mut MovingSquare(0), &running, &mut |_| {}).unwrap_err();
     assert_eq!(err.kind, FailKind::Rejected);
+    thread::sleep(Duration::from_millis(300));
+
+    // refuse for a reason a keyword cannot fix (too many computers): own kind, so the ui offers no keyword
+    let _seen = fake_projector(Fake { refuse: true, busy: true, ident: true, ..Fake::default() });
+    let running = AtomicBool::new(true);
+    let opts = CastOptions { projector_ip: Some(LOCAL), give_up_after: Some(3), ..Default::default() };
+    let err = run_with(&opts, &mut MovingSquare(0), &running, &mut |_| {}).unwrap_err();
+    assert_eq!(err.kind, FailKind::Refused);
+    assert!(err.message.contains("too many computers"), "{}", err.message);
     thread::sleep(Duration::from_millis(300));
 
     // old dialect (no record 10, like PowerLite 4650): 0x0004 login, no identifier, no 0x0108, no audio,

@@ -53,7 +53,10 @@ pub enum CastEvent {
 #[serde(rename_all = "snake_case")]
 pub enum FailKind {
     Capture,
+    // refused, a keyword may fix it
     Rejected,
+    // refused for another reason (busy, mode, version)
+    Refused,
     Unreachable,
 }
 
@@ -117,8 +120,9 @@ pub fn run_with(
                 Ok(c) => c,
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                     logln!("[-] Connection refused: {e}");
+                    let keyword = e.get_ref().and_then(|i| i.downcast_ref::<protocol::Refusal>()).is_none_or(|r| r.keyword);
                     return Err(CastError {
-                        kind: FailKind::Rejected,
+                        kind: if keyword { FailKind::Rejected } else { FailKind::Refused },
                         message: e.to_string(),
                     });
                 }
