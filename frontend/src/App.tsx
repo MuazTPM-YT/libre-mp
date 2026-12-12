@@ -372,14 +372,15 @@ function App() {
     connectSaved(saved[0]);
   }, [settings.autoReconnect, saved]);
 
-  // list rows, saved ones not repeated
-  const savedKeys = new Set(saved.flatMap((p) => [p.ssid, p.name, p.ip]).filter(Boolean));
+  // list rows, saved ones not repeated. lan match by ip, wi-fi by ssid: one model name can sit in many rooms
+  const savedIps = new Set(saved.map((p) => p.ip).filter(Boolean));
+  const savedSsids = new Set(saved.map((p) => p.ssid).filter(Boolean));
   const projectorRows: Row[] = [
     ...found
-      .filter((f) => !savedKeys.has(f.name) && !savedKeys.has(f.ip))
+      .filter((f) => !savedIps.has(f.ip))
       .map((f) => ({ key: `lan-${f.ip}`, name: f.name, sub: `On this network · ${f.ip}`, projector: true, found: f })),
     ...networks
-      .filter((n) => n.is_projector && !savedKeys.has(n.ssid))
+      .filter((n) => n.is_projector && !savedSsids.has(n.ssid))
       .map((n) => ({
         key: `wifi-${n.ssid}`,
         name: projName(n.ssid),
@@ -391,7 +392,7 @@ function App() {
       })),
   ].filter((r) => matches(query, r.name, r.sub));
   const otherRows: Row[] = networks
-    .filter((n) => !n.is_projector && !savedKeys.has(n.ssid) && matches(query, n.ssid))
+    .filter((n) => !n.is_projector && !savedSsids.has(n.ssid) && matches(query, n.ssid))
     .map((n) => ({
       key: `wifi-${n.ssid}`,
       name: n.ssid,
@@ -422,7 +423,7 @@ function App() {
         {r.secured && <Lock size={13} aria-label="Secured" />}
         {r.signal !== undefined && <SignalIcon signal={r.signal} />}
       </span>
-      {connectButton(() => connectRow(r), `Connect to ${r.name}`)}
+      {connectButton(() => connectRow(r), `Connect to ${r.name}, ${r.sub}`)}
     </div>
   );
 
@@ -535,6 +536,7 @@ function App() {
               <div className="lm-group">
                 {savedRows.map((p) => {
                   const name = p.name || projName(p.ssid);
+                  const where = p.ip || p.ssid;
                   return (
                     <div className="lm-row" key={p.key}>
                       <span className="lm-tile projector" aria-hidden="true">
@@ -542,16 +544,16 @@ function App() {
                       </span>
                       <div className="lm-row-text">
                         <div className="lm-row-name">{name}</div>
-                        <div className="lm-row-sub">{p.ip || p.ssid}</div>
+                        <div className="lm-row-sub">{where}</div>
                       </div>
-                      {connectButton(() => connectSaved(p), `Connect to ${name}`)}
+                      {connectButton(() => connectSaved(p), `Connect to ${name}, ${where}`)}
                       <button
                         type="button"
                         className="lm-icon-btn"
                         disabled={busy}
                         onClick={() => forget(p)}
                         title="Forget"
-                        aria-label={`Forget ${name}`}
+                        aria-label={`Forget ${name}, ${where}`}
                       >
                         <Trash2 size={15} />
                       </button>
