@@ -110,8 +110,14 @@ export function LiveScanModal({ isOpen, onClose, onDecoded }: Props) {
       <div className="lm-camera">
         {shown ? (
           <img src={shown} alt={still ? 'Photo of the QR code' : 'Live camera preview'} />
+        ) : error ? (
+          // no picture to show: the error fills the frame instead of an empty black box
+          <div className="lm-camera-busy" role="alert">
+            <CircleAlert size={20} />
+            <span>{error}</span>
+          </div>
         ) : (
-          !error && <span className="lm-camera-note">Starting camera…</span>
+          <span className="lm-camera-note">Starting camera…</span>
         )}
         {busy && (
           <div className="lm-camera-busy" role="status">
@@ -120,7 +126,7 @@ export function LiveScanModal({ isOpen, onClose, onDecoded }: Props) {
           </div>
         )}
       </div>
-      {error && (
+      {error && shown && (
         <div className="lm-field-error" role="alert">
           <CircleAlert size={14} />
           <span>{error}</span>
