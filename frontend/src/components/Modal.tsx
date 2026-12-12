@@ -71,7 +71,7 @@ export function Modal({ isOpen, onClose, title, text, children, footer, wide, cl
       }
       const panel = panelRef.current;
       if (e.key !== 'Tab' || !panel) return;
-      const items = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => el.offsetParent !== null);
+      const items = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => el.offsetParent !== null && el.tabIndex >= 0);
       if (items.length === 0) {
         e.preventDefault();
         return;

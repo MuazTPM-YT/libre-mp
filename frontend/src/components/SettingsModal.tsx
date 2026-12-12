@@ -45,6 +45,45 @@ const APPEARANCES: [Appearance, string][] = [
   ['dark', 'Dark'],
 ];
 
+// radio group: one tab stop, arrows move the choice (wai-aria radio pattern)
+function Segmented<T extends string>({
+  labelledBy,
+  options,
+  value,
+  onChange,
+}: {
+  labelledBy: string;
+  options: [T, string][];
+  value: T;
+  onChange: (value: T) => void;
+}) {
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const at = options.findIndex(([v]) => v === value);
+    const next = (at + step + options.length) % options.length;
+    onChange(options[next][0]);
+    e.currentTarget.querySelectorAll<HTMLButtonElement>('button')[next]?.focus();
+  };
+  return (
+    <div className="lm-seg" role="radiogroup" aria-labelledby={labelledBy} onKeyDown={onKeyDown}>
+      {options.map(([v, label]) => (
+        <button
+          key={v}
+          type="button"
+          role="radio"
+          aria-checked={value === v}
+          tabIndex={value === v ? 0 : -1}
+          onClick={() => onChange(v)}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 // settings sheet: appearance, projector type, two switches
 export function SettingsModal({ isOpen, onClose, settings, onApply }: Props) {
   return (
@@ -63,38 +102,24 @@ export function SettingsModal({ isOpen, onClose, settings, onApply }: Props) {
         <div>
           <strong id="lm-appearance">Appearance</strong>
         </div>
-        <div className="lm-seg" role="radiogroup" aria-labelledby="lm-appearance">
-          {APPEARANCES.map(([value, label]) => (
-            <button
-              key={value}
-              type="button"
-              role="radio"
-              aria-checked={settings.appearance === value}
-              onClick={() => onApply({ ...settings, appearance: value })}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <Segmented
+          labelledBy="lm-appearance"
+          options={APPEARANCES}
+          value={settings.appearance}
+          onChange={(appearance) => onApply({ ...settings, appearance })}
+        />
       </div>
       <div className="lm-setting">
         <div>
           <strong id="lm-projector-type">Projector type</strong>
           <span>Keep Automatic. Pick Older only if casting fails on a projector made for EasyMP Network Projection.</span>
         </div>
-        <div className="lm-seg" role="radiogroup" aria-labelledby="lm-projector-type">
-          {PROJECTOR_TYPES.map(([value, label]) => (
-            <button
-              key={value}
-              type="button"
-              role="radio"
-              aria-checked={settings.projectorType === value}
-              onClick={() => onApply({ ...settings, projectorType: value })}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <Segmented
+          labelledBy="lm-projector-type"
+          options={PROJECTOR_TYPES}
+          value={settings.projectorType}
+          onChange={(projectorType) => onApply({ ...settings, projectorType })}
+        />
       </div>
       {SWITCHES.map(({ key, label, hint }) => (
         <div className="lm-setting" key={key}>
