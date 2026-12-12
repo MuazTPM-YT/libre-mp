@@ -52,9 +52,9 @@ struct Seen {
 }
 
 // 0x0015 payload: mac, zero head to 26, root record (type 0, u16 le length, 1 byte), one child: type 8 with
-// 8 flag bytes (byte 3 bit 0 = two-way keep-alive)
+// 8 flag bytes (byte 0 bit 1 = META wanted, byte 3 bit 2 = long META, byte 3 bit 0 = two-way keep-alive)
 fn caps_payload(keepalive: bool) -> Vec<u8> {
-    let rec = [8u8, 8, 0, 0, 0, keepalive as u8, 0, 0, 0, 0];
+    let rec = [8u8, 8, 0x02, 0, 0, 0x04 | keepalive as u8, 0, 0, 0, 0];
     let mut p = MAC.to_vec();
     p.resize(26, 0);
     p.push(0);
@@ -85,9 +85,7 @@ fn fake_projector(status: u8, keepalive: bool, ident: bool) -> Arc<Mutex<Seen>> 
         info.extend_from_slice(&[0u8; 12]);
         info.extend_from_slice(&MAC);
         reg.write_all(&eemp(0x0003, &info)).unwrap();
-        if keepalive {
-            reg.write_all(&eemp(0x0015, &caps_payload(true))).unwrap();
-        }
+        reg.write_all(&eemp(0x0015, &caps_payload(keepalive))).unwrap();
         drop(reg);
 
         // auth: 0x0102 or 0x0103, then status query, ready, stream go
@@ -196,7 +194,7 @@ fn blocks(stream: &[u8]) -> Vec<(bool, u32, u32)> {
     let mut meta = false;
     while at + 20 <= stream.len() {
         assert_eq!(&stream[at..at + 8], b"EPRD0600");
-        if stream[at + 20] == 0xcc {
+        if matches!(stream[at + 20], 0xc8 | 0xcc) {
             meta = true;
             at += 20 + u32::from_le_bytes(stream[at + 16..at + 20].try_into().unwrap()) as usize;
             continue;
@@ -263,7 +261,8 @@ fn fake_projector_session() {
     assert_eq!(b[0], (true, 4, 1024 * 768), "first frame whole, with meta");
     let partial: Vec<_> = b[1..].iter().filter(|x| x.2 < 1024 * 768).collect();
     assert!(partial.len() >= 8, "later frames send only changed parts: {b:?}");
-    assert!(partial.iter().all(|x| !x.0 && x.2 <= 2 * 64 * 32), "parts small, no meta: {b:?}");
+    assert!(partial.iter().all(|x| x.2 <= 2 * 64 * 32), "parts small: {b:?}");
+    assert!(b[1..].iter().all(|x| !x.0), "META only once, the screen size never changed: {b:?}");
     drop(seen);
 
     // iProjection sends 0x000A 15 s after login whatever the flag says; this projector also reports the flag.

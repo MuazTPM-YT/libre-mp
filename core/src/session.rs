@@ -198,6 +198,8 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
     let mut last_heartbeat = Instant::now();
     let mut last_full = Instant::now();
     let mut prev: Option<Vec<u8>> = None;
+    // pc screen size the last META told the projector; none = no META yet
+    let mut meta_for: Option<Option<(u32, u32)>> = None;
     let mut sent = 0u64;
     let mut bytes = 0u64;
     let started = Instant::now();
@@ -229,8 +231,12 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
                 continue;
             };
             let t_capture = t0.elapsed();
+            // iProjection sends META at start and on a display change only (CaptureProccess PJCON:0x481c2)
+            let screen_size = grabber.screen_size();
+            let new_display = meta_for != Some(screen_size);
 
             let plan = match &prev {
+                _ if new_display => Plan::Full,
                 Some(p) if !full_only && last_full.elapsed() < FULL_REFRESH => match dirty_rects(p, &screen, tile) {
                     Some(r) if r.is_empty() => Plan::Skip,
                     Some(r) => Plan::Partial(r),
@@ -243,7 +249,7 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
                 Plan::Skip => None,
                 Plan::Full => {
                     last_full = Instant::now();
-                    Some((whole.as_slice(), true))
+                    Some((whole.as_slice(), new_display))
                 }
                 Plan::Partial(rects) => Some((rects.as_slice(), false)),
             };
@@ -251,8 +257,12 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
                 let jpegs = encode_all(&screen, rects);
                 let tiles: Vec<VideoTile> =
                     rects.iter().zip(&jpegs).map(|(r, jpeg)| VideoTile { jpeg, x: r.x, y: r.y, w: r.w, h: r.h }).collect();
-                protocol::build_video_frame(my_ip, &tiles, with_meta)
+                let meta = with_meta.then(|| display_meta(&client.caps, screen_size)).flatten();
+                protocol::build_video_frame(my_ip, &tiles, meta.as_deref())
             });
+            if frame.is_some() && new_display {
+                meta_for = Some(screen_size);
+            }
             let t_encode = t0.elapsed();
 
             if let Some(frame) = &frame {
@@ -294,6 +304,14 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
         bytes / 1024
     );
     reason
+}
+
+// META for this pc screen: frame size, screen size, where fit_rect put the picture
+fn display_meta(caps: &protocol::ProjectorCaps, screen: Option<(u32, u32)>) -> Option<Vec<u8>> {
+    let (sw, sh) = screen.unwrap_or((STREAM_W, STREAM_H));
+    let (x, y, w, h) = capture::fit_rect(sw, sh);
+    let u = |v: u32| v.min(u16::MAX as u32) as u16;
+    protocol::meta_block(caps, (u(STREAM_W), u(STREAM_H)), (u(sw), u(sh)), (u(x), u(y), u(w), u(h)))
 }
 
 // changed areas between two rgb frames, cut to tile size. empty = no change, none = send whole frame

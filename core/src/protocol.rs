@@ -1269,16 +1269,26 @@ pub fn send_frame(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
 
 // ─── eprd frame builder ─────────────────────────────────────────────────────
 
-// 46-byte display config from windows capture, sent with whole frames. bytes 24..36 = pc 1600x900, picture box (0, 96, 1024, 576).
-// RESEARCHLAB ignores the box (shows whole frame); changing these bytes never helped on hardware, so keep windows bytes
-const META_DISPLAY_CONFIG: [u8; 46] = [
-    0xcc, 0x00, 0x00, 0x00, 0x04, 0x00, 0x03, 0x00,
-    0x20, 0x20, 0x00, 0x01, 0xff, 0x00, 0xff, 0x00,
-    0xff, 0x00, 0x10, 0x08, 0x00, 0x00, 0x00, 0x00,
-    0x06, 0x40, 0x03, 0x84, 0x00, 0x00, 0x00, 0x60,
-    0x04, 0x00, 0x02, 0x40, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
+// META display config (CProjectorNetwork::ChangeConfiguration): only when record 8 byte 0 bit 1
+// (DynamicResolutionChange). 46-byte 0xCC with pc size and picture box when record 8 byte 3 bit 2, else
+// 24-byte 0xC8. 32 bpp, rgb 8:8:8 at shifts 16/8/0. all sizes u16 be
+pub fn meta_block(caps: &ProjectorCaps, frame: (u16, u16), pc: (u16, u16), pic: (u16, u16, u16, u16)) -> Option<Vec<u8>> {
+    if !caps.flag(0, 1) {
+        return None;
+    }
+    let long = caps.flag(3, 2);
+    let mut m = vec![if long { 0xcc } else { 0xc8 }, 0, 0, 0];
+    m.extend_from_slice(&frame.0.to_be_bytes());
+    m.extend_from_slice(&frame.1.to_be_bytes());
+    m.extend_from_slice(&[0x20, 0x20, 0x00, 0x01, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x10, 0x08, 0, 0, 0, 0]);
+    if long {
+        for v in [pc.0, pc.1, pic.0, pic.1, pic.2, pic.3] {
+            m.extend_from_slice(&v.to_be_bytes());
+        }
+        m.extend_from_slice(&[0; 10]);
+    }
+    Some(m)
+}
 
 // one jpeg tile + place (16-byte descriptor on wire)
 pub struct VideoTile<'a> {
@@ -1294,18 +1304,18 @@ fn jpeg_len_tag(n: usize) -> [u8; 4] {
     [0x90, 0x80 | (n & 0x7f) as u8, 0x80 | (n >> 7 & 0x7f) as u8, (n >> 14 & 0x7f) as u8]
 }
 
-// eprd frame from jpeg tiles, byte-same as windows. count field = tile count
-pub fn build_video_frame(my_ip: Ipv4Addr, tiles: &[VideoTile], with_meta: bool) -> Vec<u8> {
+// eprd frame from jpeg tiles, byte-same as windows. count field = tile count. meta block first when given
+pub fn build_video_frame(my_ip: Ipv4Addr, tiles: &[VideoTile], meta: Option<&[u8]>) -> Vec<u8> {
     let ip = my_ip.octets();
     let mut buf = Vec::with_capacity(16384);
 
-    // meta block first when asked (size le)
-    if with_meta {
+    // meta size is le, unlike video blocks
+    if let Some(meta) = meta {
         buf.extend_from_slice(b"EPRD0600");
         buf.extend_from_slice(&ip);
         buf.extend_from_slice(&0u32.to_le_bytes()); // msg_id
-        buf.extend_from_slice(&(META_DISPLAY_CONFIG.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&META_DISPLAY_CONFIG);
+        buf.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        buf.extend_from_slice(meta);
     }
 
     // payload: tile count + per tile 16-byte descriptor + jpeg
