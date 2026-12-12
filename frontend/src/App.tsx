@@ -281,8 +281,8 @@ function App() {
     };
   }, [remember]);
 
-  // find projector, join its wi-fi if needed, start cast
-  const connect = useCallback(async (t: Target): Promise<boolean> => {
+  // find projector, join its wi-fi if needed, start cast. onError: caller shows the failure itself (password sheet)
+  const connect = useCallback(async (t: Target, onError?: (message: string) => void): Promise<boolean> => {
     const run = ++runRef.current;
     const stale = () => runRef.current !== run;
     setStatus({ kind: 'working', target: t, detail: `Looking for ${t.name}…`, cancellable: true });
@@ -318,7 +318,12 @@ function App() {
       if (stale()) return false;
       castIdRef.current = null;
       castTargetRef.current = null;
-      setStatus({ kind: 'error', message: errText(e), target: t });
+      if (onError) {
+        onError(errText(e));
+        setStatus({ kind: 'idle' });
+      } else {
+        setStatus({ kind: 'error', message: errText(e), target: t });
+      }
       invoke('stop_cast').catch(() => {});
       return false;
     }
@@ -678,9 +683,7 @@ function App() {
           const t = { ...passwordFor, password };
           setPasswordFor(t);
           setPasswordError(null);
-          const ok = await connect(t);
-          if (ok) setPasswordFor(null);
-          else setPasswordError('Could not join. Check the password and try again.');
+          if (await connect(t, setPasswordError)) setPasswordFor(null);
         }}
       />
 
