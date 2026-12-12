@@ -1,4 +1,4 @@
-//! Run log: one file per start in logs/, every line timestamped (UTC, ms) and tagged with its thread.
+//! Run log: one file per start in the per-user log dir, every line timestamped (UTC, ms) and tagged with its thread.
 //! Everything also goes to stderr like before. Passwords and keywords never reach the file.
 
 use std::fs::{self, File, OpenOptions};
@@ -21,15 +21,6 @@ macro_rules! logln {
     ($($arg:tt)*) => { $crate::log::write(&format!($($arg)*)) };
 }
 
-// repo logs/ when this build's source tree still exists, else per-user log dir
-pub fn default_dir() -> PathBuf {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().map(Path::to_path_buf);
-    match repo.filter(|r| r.join("Cargo.toml").is_file() && r.join("core").is_dir()) {
-        Some(r) => r.join("logs"),
-        None => user_dir(),
-    }
-}
-
 // per-user log dir by os convention
 pub fn user_dir() -> PathBuf {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -43,24 +34,16 @@ pub fn user_dir() -> PathBuf {
     }
 }
 
-// open log file (repo logs/, then user dir), write system header. none = stderr only
+// open log file in user dir, write system header. none = stderr only
 pub fn init(app: &str, version: &str) -> Option<PathBuf> {
     if let Some(p) = PATH.get() {
         return Some(p.clone());
     }
     let now = SystemTime::now();
     let name = format!("libremp-{}-{app}-{}.log", file_stamp(now), std::process::id());
-    let mut opened = None;
-    for dir in [default_dir(), user_dir()] {
-        match open_in(&dir, &name) {
-            Ok(f) => {
-                opened = Some((dir.join(&name), f));
-                break;
-            }
-            Err(e) => eprintln!("[-] Log: cannot write in {}: {e}", dir.display()),
-        }
-    }
-    let (path, file) = opened?;
+    let dir = user_dir();
+    let file = open_in(&dir, &name).map_err(|e| eprintln!("[-] Log: cannot write in {}: {e}", dir.display())).ok()?;
+    let path = dir.join(&name);
     if FILE.set(Mutex::new(file)).is_err() || PATH.set(path.clone()).is_err() {
         return PATH.get().cloned();
     }
@@ -69,11 +52,20 @@ pub fn init(app: &str, version: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-// make dir, drop old files, create new file
+// make dir, drop old files, create new file. unix: dir 0700, file 0600; a dir we cannot lock down
+// (someone else's, say in a shared temp dir) is an error
 fn open_in(dir: &Path, name: &str) -> std::io::Result<File> {
     fs::create_dir_all(dir)?;
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        opts.mode(0o600);
+    }
     prune(dir, KEEP_FILES - 1);
-    OpenOptions::new().create_new(true).append(true).open(dir.join(name))
+    opts.open(dir.join(name))
 }
 
 // keep newest `keep` libremp-*.log files (names sort by time)
@@ -318,6 +310,23 @@ mod tests {
         left.sort();
         assert_eq!(left, ["libremp-20260104T000000Z-app-1.log", "libremp-20260105T000000Z-app-1.log", "notes.txt"]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // logs hold ssids, macs and login bytes: only this user may read them
+    #[cfg(unix)]
+    #[test]
+    fn log_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("libremp-perm-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("logs");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(open_in(&dir, "libremp-x.log").unwrap());
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700, "dir");
+        assert_eq!(mode(&dir.join("libremp-x.log")), 0o600, "file");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

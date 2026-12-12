@@ -34,9 +34,9 @@ Ground truth is a Windows iProjection session capture: `git show b1a85c2:test.pc
 
 ## Run logs (`core/src/log.rs`)
 
-- One file per start: `logs/libremp-<UTC time>-<app|cli>-<pid>.log` in the repo. If the source tree is gone, the
-  file goes to `~/.local/state/libremp/logs/` (macOS `~/Library/Logs/LibreMP`, Windows `%LOCALAPPDATA%\LibreMP\logs`).
-  The 50 newest files are kept. `logs/` is gitignored.
+- One file per start: `libremp-<UTC time>-<app|cli>-<pid>.log` in `~/.local/state/libremp/logs/` (macOS
+  `~/Library/Logs/LibreMP`, Windows `%LOCALAPPDATA%\LibreMP\logs`). Unix: dir 0700, file 0600, because the log holds
+  SSIDs, MACs and login bytes. The 50 newest files are kept.
 - Every line has a UTC time (ms) and the thread name. Everything printed before still goes to stderr.
 - Contents: system header (OS, distro, kernel, desktop variables), a network snapshot on every connect try
   (addresses, routes, neighbours, NetworkManager devices, Wi-Fi list with security, firewall services), the Wi-Fi

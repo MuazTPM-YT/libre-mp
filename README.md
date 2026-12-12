@@ -55,7 +55,7 @@ Some projectors show a 4-digit **Projector Keyword** on screen. When the project
 The keyword goes as 4 ASCII digits into the 16-byte field right after the MAC in the `0x0101` login packet. This matches Rhino Security Labs' working EasyMP PIN tool, which puts the PIN in the same place. Our own packet capture came from a projector with the keyword switched off, so this path has not yet run against real keyword-protected hardware. If it fails on your projector, capture Epson iProjection connecting to it and compare the `0x0101` packet with `core/tests/handshake_snapshot.rs`. Switching the keyword off in the projector's network menu always works.
 
 ### Logs
-Each start writes a log to `logs/` in this folder (or `~/.local/state/libremp/logs/` if the folder is gone). If a projector does not work, send that file. Passwords and keywords are never written to it.
+Each start writes a log to `~/.local/state/libremp/logs/` (macOS `~/Library/Logs/LibreMP`, Windows `%LOCALAPPDATA%\LibreMP\logs`). Only your user can read it. If a projector does not work, send that file. Passwords and keywords are never written to it.
 
 ### Known limitations
 - Windows and macOS are built and unit-tested in CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Casting to real hardware from Windows and macOS still needs a person with a projector to try it.
