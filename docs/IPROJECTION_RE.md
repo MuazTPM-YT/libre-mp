@@ -310,7 +310,8 @@ O = Observed in code, I = Inferred, U = Unknown.
 **Hardware facts that the code does not explain**
 - RESEARCHLAB shows the 1024×768 frame stretched to 16:9 and cuts ~5.5 % off each edge (grid and circle photos).
   iProjection has no code for this, so its own picture would look the same there. LibreMP keeps its measured
-  `VISIBLE` / `PIXEL_ASPECT` fit for now.
+  `VISIBLE` / `PIXEL_ASPECT` fit and its 1024×768 frame (decision 2026-12-12). The frame size from records 3/4/11 and
+  the square-pixel fit wait for a tester with a 1280×800 projector (EB-536Wi).
 
 ## 4. Still unknown
 

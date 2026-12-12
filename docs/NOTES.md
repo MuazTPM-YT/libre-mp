@@ -124,9 +124,13 @@ Checked against `windows_perfect_stream.bin`: the reassembled video channel of t
 
 ## Wi-Fi (`core/src/wifi.rs`)
 
-- Linux uses `nmcli`. A stale saved profile without a key gives "key-mgmt: property is missing". We delete that one profile and retry once. We never delete a profile on any other error.
-- Windows uses `netsh`. The profile is written as a temporary XML file with `connectionMode=manual`, so Windows does not jump to the projector network on its own later. `netsh wlan connect` returns before the join finishes, so we poll `show interfaces`. Keys differ by locale (for example `Status`/`Profil`), so matching is loose.
-- macOS uses `system_profiler` (the `airport` tool is gone since macOS 14) and `networksetup`. `networksetup` exits with 0 even when it fails, so we read its output.
+- Linux uses `nmcli`. The password never goes on its command line (other local users can read that): LibreMP adds or
+  fixes up a `wpa-psk` profile named after the SSID, without the key, then runs `nmcli connection up id <ssid>
+  passwd-file <file>`. The file is new, 0600, in `$XDG_RUNTIME_DIR`, and removed right after. Open networks use
+  `nmcli dev wifi connect`. If the join fails, LibreMP rescans once and tries again.
+- Windows uses `netsh`. The profile is written as a new temporary XML file (unique name, must not exist yet) with `connectionMode=manual`, so Windows does not jump to the projector network on its own later. `netsh wlan connect` returns before the join finishes, so we poll `show interfaces`. Keys differ by locale (for example `Status`/`Profil`), so matching is loose.
+- macOS uses `system_profiler` (the `airport` tool is gone since macOS 14) and `networksetup`. `networksetup` exits with 0 even when it fails, so we read its output. Known risk: `networksetup -setairportnetwork` takes the password on its command line,
+  so another local user could read it while the join runs (a few seconds). macOS has no documented way around this.
 - Restoring the old Wi-Fi does not block, so the app can quit while the OS reconnects.
 
 ## Saved projectors (`core/src/config.rs`)
