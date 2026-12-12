@@ -528,7 +528,6 @@ pub fn run() {
 
     libremp_core::log::init("app", env!("CARGO_PKG_VERSION"));
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
         .setup(|app| {
             fit_small_screen(app);
