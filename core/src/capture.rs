@@ -55,6 +55,7 @@ pub fn detect_backend() -> CaptureBackend {
 // xcap grabber, keeps monitor handle between frames
 pub struct XcapGrabber {
     monitor: Option<xcap::Monitor>,
+    size: Option<(u32, u32)>,
 }
 
 impl Default for XcapGrabber {
@@ -65,7 +66,7 @@ impl Default for XcapGrabber {
 
 impl XcapGrabber {
     pub fn new() -> Self {
-        XcapGrabber { monitor: None }
+        XcapGrabber { monitor: None, size: None }
     }
 
     // get monitor handle; false if none
@@ -96,6 +97,7 @@ impl XcapGrabber {
                 return None;
             }
         };
+        self.size = Some((rgba.width(), rgba.height()));
         Some(fit_4ch_to_rgb(&rgba, rgba.width(), rgba.height(), [0, 1, 2]))
     }
 
@@ -148,6 +150,10 @@ pub trait FrameGrabber {
     fn grab(&mut self) -> Option<Vec<u8>>;
     // backend name for logs
     fn name(&self) -> &'static str;
+    // pc screen size behind the last frame, for the META block
+    fn screen_size(&self) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 impl FrameGrabber for XcapGrabber {
@@ -157,6 +163,9 @@ impl FrameGrabber for XcapGrabber {
     fn name(&self) -> &'static str {
         "xcap (portal / PipeWire)"
     }
+    fn screen_size(&self) -> Option<(u32, u32)> {
+        self.size
+    }
 }
 
 // wayland grabber: portal screencast + pipewire, pointer drawn in
@@ -164,13 +173,14 @@ impl FrameGrabber for XcapGrabber {
 pub struct PipeWireGrabber {
     stream: crate::screencast::PortalStream,
     last: Option<Vec<u8>>,
+    size: Option<(u32, u32)>,
 }
 
 #[cfg(target_os = "linux")]
 impl PipeWireGrabber {
     // start share session (desktop may show share dialog)
     pub fn try_new() -> Result<Self, crate::screencast::PortalError> {
-        crate::screencast::PortalStream::start().map(|stream| PipeWireGrabber { stream, last: None })
+        crate::screencast::PortalStream::start().map(|stream| PipeWireGrabber { stream, last: None, size: None })
     }
 }
 
@@ -186,11 +196,15 @@ impl FrameGrabber for PipeWireGrabber {
         }
         if let Some(f) = f {
             self.last = Some(fit_4ch_to_rgb(&f.rgba, f.width, f.height, [0, 1, 2]));
+            self.size = Some((f.width, f.height));
         }
         self.last.clone()
     }
     fn name(&self) -> &'static str {
         "portal screencast + PipeWire (cursor shown)"
+    }
+    fn screen_size(&self) -> Option<(u32, u32)> {
+        self.size
     }
 }
 
@@ -245,39 +259,49 @@ impl FrameGrabber for ScrapGrabber {
     fn name(&self) -> &'static str {
         "scrap (X11 XShm / CoreGraphics)"
     }
+    fn screen_size(&self) -> Option<(u32, u32)> {
+        Some((self.w, self.h))
+    }
 }
 
 // windows gdi grabber, cursor in
 #[cfg(windows)]
-pub struct GdiGrabber;
+pub struct GdiGrabber {
+    size: Option<(u32, u32)>,
+}
 
 #[cfg(windows)]
 impl GdiGrabber {
     pub fn try_new() -> Option<Self> {
-        Some(GdiGrabber)
+        Some(GdiGrabber { size: None })
     }
 }
 
 #[cfg(windows)]
 impl FrameGrabber for GdiGrabber {
     fn grab(&mut self) -> Option<Vec<u8>> {
-        capture_windows()
+        let (rgb, size) = capture_windows()?;
+        self.size = Some(size);
+        Some(rgb)
     }
     fn name(&self) -> &'static str {
         "windows gdi (with cursor)"
+    }
+    fn screen_size(&self) -> Option<(u32, u32)> {
+        self.size
     }
 }
 
 // best grabber for this env in proven order, xcap last. err only when user refuse share
 pub fn detect_grabber() -> Result<Box<dyn FrameGrabber>, String> {
     let backend = detect_backend();
-    eprintln!("[*] Capture: {:?} session detected", backend);
+    logln!("[*] Capture: {:?} session detected", backend);
 
     macro_rules! first_of {
         ($($ctor:expr),+ $(,)?) => {{
             $(
                 if let Some(g) = $ctor {
-                    eprintln!("[+] Capture backend: {}", g.name());
+                    logln!("[+] Capture backend: {}", g.name());
                     return Ok(Box::new(g));
                 }
             )+
@@ -302,13 +326,13 @@ pub fn detect_grabber() -> Result<Box<dyn FrameGrabber>, String> {
                 #[cfg(target_os = "linux")]
                 match PipeWireGrabber::try_new() {
                     Ok(g) => {
-                        eprintln!("[+] Capture backend: {}", g.name());
+                        logln!("[+] Capture backend: {}", g.name());
                         return Ok(Box::new(g));
                     }
                     Err(crate::screencast::PortalError::Cancelled) => {
                         return Err("Screen sharing was refused. Allow it when your desktop asks, then cast again.".to_string());
                     }
-                    Err(e) => eprintln!("[*] Screen sharing unavailable: {e}"),
+                    Err(e) => logln!("[*] Screen sharing unavailable: {e}"),
                 }
                 // no xwayland scrap: it only sees x11 windows, so wayland screen comes out black.
                 // screenshot per frame instead (wlroots screencopy; kde/gnome may ask every frame)
@@ -419,8 +443,8 @@ pub fn encode_tile(screen: &[u8], x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
 // ─── windows gdi capture ────────────────────────────────────────────────────
 
 #[cfg(windows)]
-// windows screen via gdi, cursor drawn in
-pub fn capture_windows() -> Option<Vec<u8>> {
+// windows screen via gdi, cursor drawn in; frame + screen size
+pub fn capture_windows() -> Option<(Vec<u8>, (u32, u32))> {
     use std::ptr::null_mut;
     use winapi::um::wingdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDeviceCaps,
@@ -512,12 +536,12 @@ pub fn capture_windows() -> Option<Vec<u8>> {
             return None;
         }
 
-        Some(fit_bgra_to_rgb(&bgra_buf, width as u32, height as u32))
+        Some((fit_bgra_to_rgb(&bgra_buf, width as u32, height as u32), (width as u32, height as u32)))
     }
 }
 #[cfg(not(windows))]
 // non-windows stub
-pub fn capture_windows() -> Option<Vec<u8>> {
+pub fn capture_windows() -> Option<(Vec<u8>, (u32, u32))> {
     None
 }
 

@@ -15,6 +15,7 @@ import { PasswordModal } from './components/PasswordModal';
 import { ManualConnectModal } from './components/ManualConnectModal';
 import { LiveScanModal, type QrResult } from './components/LiveScanModal';
 import { KeywordModal } from './components/KeywordModal';
+import { Modal } from './components/Modal';
 
 interface WifiNetwork {
   ssid: string;
@@ -30,6 +31,7 @@ interface FoundProjector {
 }
 
 interface SavedProjector {
+  key: string;
   name: string;
   ssid: string;
   ip: string;
@@ -43,7 +45,8 @@ type CastEvent =
 
 interface CastEnd {
   id: number;
-  error: { kind: 'capture' | 'rejected' | 'unreachable'; message: string } | null;
+  // rejected = keyword may fix it; refused = other refusal (busy, mode, version)
+  error: { kind: 'capture' | 'rejected' | 'refused' | 'unreachable'; message: string } | null;
 }
 
 // everything one connect needs
@@ -58,7 +61,7 @@ interface Target {
 
 type Status =
   | { kind: 'idle' }
-  | { kind: 'working'; target: Target; detail: string; cancellable: boolean }
+  | { kind: 'working'; target: Target; detail: string; cancellable: boolean; reconnecting?: boolean }
   | { kind: 'casting'; target: Target }
   | { kind: 'error'; message: string; target?: Target; rejected?: boolean };
 
@@ -143,6 +146,9 @@ function App() {
   const [sheet, setSheet] = useState<null | 'settings' | 'help' | 'manual' | 'scan' | 'keyword'>(null);
   const [passwordFor, setPasswordFor] = useState<Target | null>(null);
   const [passwordError, setPasswordError] = useState<string | null>(null);
+  // kept after close so the title does not blank during the exit fade
+  const [forgetting, setForgetting] = useState<SavedProjector | null>(null);
+  const [forgetOpen, setForgetOpen] = useState(false);
 
   const uploadRef = useRef<HTMLInputElement>(null);
   const scanningRef = useRef(false);
@@ -247,7 +253,14 @@ function App() {
         setStatus({ kind: 'casting', target: t });
         remember(t, payload.projector);
       } else {
-        setStatus({ kind: 'working', target: t, detail: phaseText(payload, t.name), cancellable: true });
+        // stays 'reconnecting' through the retry attempts, till casting again
+        setStatus((prev) => ({
+          kind: 'working',
+          target: t,
+          detail: phaseText(payload, t.name),
+          cancellable: true,
+          reconnecting: payload.phase === 'reconnecting' || (prev.kind === 'working' && !!prev.reconnecting),
+        }));
       }
     });
     const offEnd = listen<CastEnd>('cast-end', ({ payload }) => {
@@ -268,8 +281,8 @@ function App() {
     };
   }, [remember]);
 
-  // find projector, join its wi-fi if needed, start cast
-  const connect = useCallback(async (t: Target): Promise<boolean> => {
+  // find projector, join its wi-fi if needed, start cast. onError: caller shows the failure itself (password sheet)
+  const connect = useCallback(async (t: Target, onError?: (message: string) => void): Promise<boolean> => {
     const run = ++runRef.current;
     const stale = () => runRef.current !== run;
     setStatus({ kind: 'working', target: t, detail: `Looking for ${t.name}…`, cancellable: true });
@@ -279,7 +292,12 @@ function App() {
       if (!reachable) {
         if (!t.joinWifi) throw new Error(`${t.name} is not answering at ${t.ip}. Check that it is on and on this network.`);
         // joining cannot be cancelled halfway, or the os may end up on the wrong network
-        setStatus({ kind: 'working', target: t, detail: `Joining ${t.name}’s Wi-Fi…`, cancellable: false });
+        setStatus({
+          kind: 'working',
+          target: t,
+          detail: `Joining ${t.name}’s Wi-Fi… This step cannot be cancelled.`,
+          cancellable: false,
+        });
         await invoke('connect_to_wifi', { ssid: t.ssid, password: t.password || null });
         if (stale()) return false;
       }
@@ -287,17 +305,29 @@ function App() {
       castIdRef.current = id;
       castTargetRef.current = t;
       setStatus({ kind: 'working', target: t, detail: 'Starting…', cancellable: true });
-      await invoke('start_cast', { castId: id, ssid: t.ssid, password: t.password, ip: t.ip || null, keyword: t.keyword ?? null });
+      await invoke('start_cast', {
+        castId: id,
+        ssid: t.ssid,
+        password: t.password,
+        ip: t.ip || null,
+        keyword: t.keyword ?? null,
+        dialect: settings.projectorType,
+      });
       return true;
     } catch (e) {
       if (stale()) return false;
       castIdRef.current = null;
       castTargetRef.current = null;
-      setStatus({ kind: 'error', message: errText(e), target: t });
+      if (onError) {
+        onError(errText(e));
+        setStatus({ kind: 'idle' });
+      } else {
+        setStatus({ kind: 'error', message: errText(e), target: t });
+      }
       invoke('stop_cast').catch(() => {});
       return false;
     }
-  }, []);
+  }, [settings.projectorType]);
 
   // user stop or cancel: forget cast id first so its end event is ignored
   const stop = useCallback(async () => {
@@ -331,7 +361,7 @@ function App() {
 
   const forget = async (p: SavedProjector) => {
     try {
-      await invoke('forget_projector', { key: p.ssid || p.name });
+      await invoke('forget_projector', { key: p.key });
     } catch (e) {
       notify(errText(e), 'error');
     }
@@ -363,14 +393,15 @@ function App() {
     connectSaved(saved[0]);
   }, [settings.autoReconnect, saved]);
 
-  // list rows, saved ones not repeated
-  const savedKeys = new Set(saved.flatMap((p) => [p.ssid, p.name, p.ip]).filter(Boolean));
+  // list rows, saved ones not repeated. lan match by ip, wi-fi by ssid: one model name can sit in many rooms
+  const savedIps = new Set(saved.map((p) => p.ip).filter(Boolean));
+  const savedSsids = new Set(saved.map((p) => p.ssid).filter(Boolean));
   const projectorRows: Row[] = [
     ...found
-      .filter((f) => !savedKeys.has(f.name) && !savedKeys.has(f.ip))
+      .filter((f) => !savedIps.has(f.ip))
       .map((f) => ({ key: `lan-${f.ip}`, name: f.name, sub: `On this network · ${f.ip}`, projector: true, found: f })),
     ...networks
-      .filter((n) => n.is_projector && !savedKeys.has(n.ssid))
+      .filter((n) => n.is_projector && !savedSsids.has(n.ssid))
       .map((n) => ({
         key: `wifi-${n.ssid}`,
         name: projName(n.ssid),
@@ -382,7 +413,7 @@ function App() {
       })),
   ].filter((r) => matches(query, r.name, r.sub));
   const otherRows: Row[] = networks
-    .filter((n) => !n.is_projector && !savedKeys.has(n.ssid) && matches(query, n.ssid))
+    .filter((n) => !n.is_projector && !savedSsids.has(n.ssid) && matches(query, n.ssid))
     .map((n) => ({
       key: `wifi-${n.ssid}`,
       name: n.ssid,
@@ -393,6 +424,9 @@ function App() {
       network: n,
     }));
   const savedRows = saved.filter((p) => matches(query, p.name, p.ssid));
+
+  // error tied to one projector: card offers a retry for it first
+  const failed = status.kind === 'error' && status.target ? { target: status.target, rejected: !!status.rejected } : null;
 
   const connectButton = (onClick: () => void, label: string) => (
     <button type="button" className="lm-btn" disabled={busy} onClick={onClick} aria-label={label}>
@@ -413,7 +447,7 @@ function App() {
         {r.secured && <Lock size={13} aria-label="Secured" />}
         {r.signal !== undefined && <SignalIcon signal={r.signal} />}
       </span>
-      {connectButton(() => connectRow(r), `Connect to ${r.name}`)}
+      {connectButton(() => connectRow(r), `Connect to ${r.name}, ${r.sub}`)}
     </div>
   );
 
@@ -455,7 +489,15 @@ function App() {
 
       <main className="lm-main">
         <div className="lm-column">
-          <section className="lm-status" aria-live="polite">
+          <section className="lm-status">
+            {/* one short line for screen readers; errors speak through the callout's role=alert */}
+            <p className="lm-sr" aria-live="polite">
+              {status.kind === 'casting'
+                ? `Casting to ${status.target.name}.`
+                : status.kind === 'working'
+                  ? `${status.reconnecting ? 'Reconnecting' : 'Connecting'} to ${status.target.name}. ${status.detail}`
+                  : ''}
+            </p>
             {status.kind === 'casting' ? (
               <>
                 <div className="lm-status-head">
@@ -473,7 +515,9 @@ function App() {
               <>
                 <div className="lm-status-head">
                   <LoaderCircle size={20} className="lm-spin" aria-hidden="true" />
-                  <h1 className="lm-status-title">Connecting to {status.target.name}</h1>
+                  <h1 className="lm-status-title">
+                    {status.reconnecting ? 'Reconnecting' : 'Connecting'} to {status.target.name}
+                  </h1>
                 </div>
                 <p className="lm-status-text">{status.detail}</p>
                 <div className="lm-actions">
@@ -484,10 +528,14 @@ function App() {
               </>
             ) : (
               <>
-                <h1 className="lm-status-title">Connect to a Projector</h1>
-                <p className="lm-status-text">
-                  Scan the QR code on the projector’s network screen. LibreMP joins the projector and starts casting.
-                </p>
+                <h1 className="lm-status-title">
+                  {failed ? `Could not connect to ${failed.target.name}` : 'Connect to a Projector'}
+                </h1>
+                {!failed && (
+                  <p className="lm-status-text">
+                    Scan the QR code on the projector’s network screen. LibreMP joins the projector and starts casting.
+                  </p>
+                )}
                 {status.kind === 'error' && (
                   <div className="lm-callout" role="alert">
                     <CircleAlert size={16} />
@@ -495,20 +543,19 @@ function App() {
                   </div>
                 )}
                 <div className="lm-actions">
-                  {status.kind === 'error' && status.rejected && status.target ? (
+                  {failed?.rejected && (
                     <button type="button" className="lm-btn large primary" onClick={() => setSheet('keyword')}>
                       Enter Keyword…
                     </button>
-                  ) : (
-                    <button type="button" className="lm-btn large primary" onClick={() => setSheet('scan')}>
-                      <Camera size={16} /> Scan QR Code
-                    </button>
                   )}
-                  {status.kind === 'error' && status.target && !status.rejected && (
-                    <button type="button" className="lm-btn large" onClick={() => connect(status.target!)}>
+                  {failed && !failed.rejected && (
+                    <button type="button" className="lm-btn large primary" onClick={() => connect(failed.target)}>
                       Try Again
                     </button>
                   )}
+                  <button type="button" className={`lm-btn large ${failed ? '' : 'primary'}`.trim()} onClick={() => setSheet('scan')}>
+                    <Camera size={16} /> Scan QR Code
+                  </button>
                   <button type="button" className="lm-btn large" onClick={() => uploadRef.current?.click()}>
                     Choose Photo…
                   </button>
@@ -526,23 +573,27 @@ function App() {
               <div className="lm-group">
                 {savedRows.map((p) => {
                   const name = p.name || projName(p.ssid);
+                  const where = p.ip || p.ssid;
                   return (
-                    <div className="lm-row" key={p.ssid || p.name}>
+                    <div className="lm-row" key={p.key}>
                       <span className="lm-tile projector" aria-hidden="true">
                         <Projector size={17} />
                       </span>
                       <div className="lm-row-text">
                         <div className="lm-row-name">{name}</div>
-                        <div className="lm-row-sub">{p.ip || p.ssid}</div>
+                        <div className="lm-row-sub">{where}</div>
                       </div>
-                      {connectButton(() => connectSaved(p), `Connect to ${name}`)}
+                      {connectButton(() => connectSaved(p), `Connect to ${name}, ${where}`)}
                       <button
                         type="button"
                         className="lm-icon-btn"
                         disabled={busy}
-                        onClick={() => forget(p)}
+                        onClick={() => {
+                          setForgetting(p);
+                          setForgetOpen(true);
+                        }}
                         title="Forget"
-                        aria-label={`Forget ${name}`}
+                        aria-label={`Forget ${name}, ${where}`}
                       >
                         <Trash2 size={15} />
                       </button>
@@ -563,7 +614,11 @@ function App() {
                 projectorRows.map(renderRow)
               ) : (
                 <p className="lm-empty">
-                  {scanning ? 'Searching…' : 'No projectors found. Scan the projector’s QR code instead.'}
+                  {query
+                    ? `No projectors match “${query}”.`
+                    : scanning
+                      ? 'Searching…'
+                      : 'No projectors found. Scan the projector’s QR code instead.'}
                 </p>
               )}
             </div>
@@ -636,10 +691,34 @@ function App() {
           const t = { ...passwordFor, password };
           setPasswordFor(t);
           setPasswordError(null);
-          const ok = await connect(t);
-          if (ok) setPasswordFor(null);
-          else setPasswordError('Could not join. Check the password and try again.');
+          if (await connect(t, setPasswordError)) setPasswordFor(null);
         }}
+      />
+
+      <Modal
+        isOpen={forgetOpen}
+        onClose={() => setForgetOpen(false)}
+        onSubmit={() => {
+          if (forgetting) forget(forgetting);
+          setForgetOpen(false);
+        }}
+        title={`Forget “${forgetting ? forgetting.name || projName(forgetting.ssid) : ''}”?`}
+        text={
+          forgetting?.ssid
+            ? 'LibreMP removes it from Saved and deletes its Wi-Fi password from the system keychain. You cannot undo this.'
+            : 'LibreMP removes it from Saved. You cannot undo this.'
+        }
+        footer={
+          <>
+            {/* safe choice gets focus first */}
+            <button type="button" className="lm-btn" autoFocus onClick={() => setForgetOpen(false)}>
+              Cancel
+            </button>
+            <button type="submit" className="lm-btn destructive">
+              Forget
+            </button>
+          </>
+        }
       />
 
       <Toast toast={toast} onDismiss={dismissToast} />

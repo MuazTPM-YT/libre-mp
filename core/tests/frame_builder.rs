@@ -1,7 +1,7 @@
 //! eprd builder vs real windows stream capture, byte for byte
 
 use std::net::Ipv4Addr;
-use libremp_core::protocol::{build_video_frame, VideoTile};
+use libremp_core::protocol::{build_video_frame, meta_block, ProjectorCaps, VideoTile};
 
 // find capture file (tests run in core/)
 fn capture() -> Vec<u8> {
@@ -67,7 +67,7 @@ fn builder_reproduces_capture_first_frame_byte_for_byte() {
         .collect();
 
     // Client IP in the capture's EPRD header is 192.168.88.2.
-    let built = build_video_frame(Ipv4Addr::new(192, 168, 88, 2), &tiles, false);
+    let built = build_video_frame(Ipv4Addr::new(192, 168, 88, 2), &tiles, None);
 
     assert_eq!(built.len(), expected.len(), "frame length mismatch");
     assert!(built == expected, "frame is not byte-identical to the Windows capture");
@@ -78,7 +78,10 @@ fn first_frame_meta_matches_capture() {
     let buf = capture();
     let dummy = [0xffu8, 0xd8, 0x00, 0xff, 0xd9];
     let tiles = [VideoTile { jpeg: &dummy, x: 0, y: 0, w: 8, h: 8 }];
-    let built = build_video_frame(Ipv4Addr::new(192, 168, 88, 2), &tiles, true);
+    // RESEARCHLAB's record 8 bytes; windows had a 1600x900 screen, picture box (0, 96, 1024, 576)
+    let caps = ProjectorCaps { flags: vec![0x9f, 0x03, 0xf0, 0xd5, 0, 0, 0, 0], ..Default::default() };
+    let meta = meta_block(&caps, (1024, 768), (1600, 900), (0, 96, 1024, 576)).unwrap();
+    let built = build_video_frame(Ipv4Addr::new(192, 168, 88, 2), &tiles, Some(&meta));
     // First 66 bytes = EPRD header (20) + META (46), independent of the tiles.
     assert_eq!(&built[..66], &buf[..66], "META display-config block mismatch vs capture");
 }
@@ -131,10 +134,22 @@ fn builder_reproduces_every_captured_frame() {
         if covered < 1024 * 768 {
             partial += 1;
         }
-        assert!(build_video_frame(Ipv4Addr::new(192, 168, 88, 2), &tiles, false) == block, "block {blocks} differs");
+        assert!(build_video_frame(Ipv4Addr::new(192, 168, 88, 2), &tiles, None) == block, "block {blocks} differs");
         at += 20 + size;
         blocks += 1;
     }
     assert_eq!(blocks, 105);
     assert!(partial > 90, "windows sends mostly partial frames, got {partial}");
+}
+
+// EBC0E9E5 (record 8 byte 3 = 0x51, no bit 2) gets the short 0xC8 form, the bytes PR #5 saw on PowerLite 4650;
+// no DynamicResolutionChange bit, no META at all
+#[test]
+fn meta_form_follows_record_8() {
+    let ebc = ProjectorCaps { flags: vec![0x9f, 0x03, 0x00, 0x51, 0, 0, 0, 0], ..Default::default() };
+    let short = meta_block(&ebc, (1024, 768), (1920, 1080), (0, 0, 1024, 768)).unwrap();
+    assert_eq!(short, [0xc8, 0, 0, 0, 4, 0, 3, 0, 0x20, 0x20, 0, 1, 0xff, 0, 0xff, 0, 0xff, 0, 0x10, 8, 0, 0, 0, 0]);
+    let none = ProjectorCaps { flags: vec![0x9d, 0x03, 0x00, 0x55], ..Default::default() };
+    assert_eq!(meta_block(&none, (1024, 768), (1920, 1080), (0, 0, 1024, 768)), None);
+    assert_eq!(meta_block(&ProjectorCaps::default(), (1024, 768), (1920, 1080), (0, 0, 1024, 768)), None);
 }

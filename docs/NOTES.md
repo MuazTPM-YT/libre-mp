@@ -7,29 +7,73 @@ The code keeps one short comment per function (see `CLAUDE.md`). The longer reas
 Ground truth is a Windows iProjection session capture: `git show b1a85c2:test.pcap` (client `192.168.88.2`, projector `192.168.88.1`). `core/tests/handshake_snapshot.rs` locks the control-channel bytes to it. The real MAC is replaced with a fake one, because the MAC only passes through.
 
 - **Ports.** Control is on TCP 3620 (EEMP). Video and audio are on TCP 3621 (EPRD).
+- **UDP search (from iProjection, `docs/IPROJECTION_RE.md` §3b item 8).** If no usual address answers, LibreMP
+  sends iProjection's search: a bare 20-byte header, command `0x0001`, length 0, from UDP port 3620 to
+  `255.255.255.255:3620` and to each attached subnet's broadcast address. Projectors answer with `0x0003` to UDP 3620.
+  Every address that answers is then tried. The app's "Projectors Nearby" list uses the same search.
+  An active firewall (ufw, firewalld) drops these answers unless UDP 3620 is open.
 - **Where the projector is.** In Simple AP / Quick Connect mode the projector is the DHCP server and gives itself out as the router. So its address is a default gateway. We try every default gateway, because a laptop also on Ethernet or a VPN has several. Order: an explicit IP (from the QR code), then the gateways, then `192.168.88.1`.
 - **Bounded connects.** Each connect times out after 3 s. A wrong address must fail in seconds, not in the OS's ~2 minutes.
 - **Registration (`0x0002`).** It is 68 bytes; older code sent 64. The projector answers with its name (`0x0003`, `payload[4..36]`) and MAC (`0x0015`, `payload[0..6]`; `0x0003` `payload[48..54]` as a fallback). The Windows client uses these for login, so no password or SSID parsing is needed.
 - **Login (`0x0101`).** It is a TLV structure, byte-identical to Windows when there is no keyword. Byte 142 is TLV tag `0x0B`, not the name length. It only looked like `len("RESEARCHLAB") = 11`, and that hid a bug.
 - **Projector Keyword.** It is 4 ASCII digits in the 16-byte field right after the MAC, zero-padded. Our capture had the keyword switched off, so this placement comes from Rhino Security Labs' working EasyMP PIN tool (`RhinoSecurityLabs/Security-Research`, `exploits/Epson/easymp-pintest.py`). That tool puts the PIN in the same position (MAC, then PIN, then zero padding, then projector IP) in an older version of the packet. It has not yet run against real keyword-protected hardware.
-- **Login reply (`0x0102`).** Byte 51 (payload offset 30) is `0` on success. A non-zero value means refused: a wrong or missing keyword, or another device presenting. A refusal ends the cast at once. Retrying cannot fix it.
+- **Login fields from the projector.** Items `0x0F` (max users), `0x0D` (Multi-PC protocol version, only when the
+  projector's record 10 has the moderator bit) and `0x26` (deliver/thumbnail) come from capability record 10, as in
+  iProjection (`docs/IPROJECTION_RE.md` §3c). A wrong version makes the projector answer `0x0103`, category 4, cause 8.
+- **Login refusal (`0x0103`).** Category and cause are u32 at payload 4 and 8. LibreMP stops and shows the reason in
+  words (iProjection's category/cause table, `reject_reason`). Only category 4 cause 3 (keyword wrong or missing) and
+  the old path's `0x000D` are kind `rejected`, and the app offers **Enter Keyword…**. Every other cause (too many
+  computers, mirroring, mode, version) is kind `refused`, and the app offers **Try Again**. Retrying the same login
+  cannot fix a refusal, so the cast ends at once.
+- **Login reply (`0x0102`).** iProjection reads no status byte in it (`docs/IPROJECTION_RE.md` §3e). Byte 4 is the
+  keep-alive mode. Byte 5 bit 3 asks for the 36-byte identifier on 3621; LibreMP sends it only then (and when no reply
+  came, as before).
+- **Two login dialects.** A projector that sends capability record 10 (MultiPC) gets the NSC10 login `0x0101`. One
+  without it gets the EasyMP 2.86 login `0x0004` / reply `0x0005`: no `0x010E` / `0x0108` / `0x0110`, no audio, a
+  keep-alive every 5 s, and a wait for `0x0016` only when record 8 has pause/resume. A projector with no capabilities at
+  all keeps `0x0101`. The rule is inferred from four projectors, so **Settings → Projector type** (Automatic / Newer /
+  Older) can force either login. The CLI always uses Automatic.
+- **During a cast.** `0x0016` u32 @4 = 1 pauses (LibreMP stops sending and sends a whole frame on resume), 0 or 3
+  resumes. `0x0008`, `0x0009`, `0x000D`, `0x0103`, `0x0105`, `0x0107` and `0x0111` end the session with a reason.
 - **After login.** The projector sends status queries (`0x010E`). We must answer with `0x0108`, or the projector resets the session after about 50 s. `0x0110` means "ready to stream". `0x0016` arrives after the video channels open.
 - **Heartbeat reads are non-blocking.** On Windows, a socket read that times out leaves the socket in an undefined state. So `EpsonClient::service_control` switches to non-blocking and reads everything waiting.
 - **Message framing.** TCP can split one EEMP message over two reads or join several in one. `EempBuf` keeps the partial tail until the rest arrives, so no `0x010E` query is lost. A length above 64 KB is treated as junk, and the buffer looks for the next `EEMP0100`.
-- **Capabilities (`0x0015`).** Layout taken from iProjection 4.10 (`docs/IPROJECTION_RE.md`): a 26-byte head, a big-endian `u16` length, 2 bytes, then `u8` type + `u8` length records. Record 3 is the frame size, record 5 the picture encodings (encoding `07/0b` allows 624×416 tiles), record 8 the function flags.
-- **EEMP keep-alive (`0x000A`).** A bare 20-byte header. iProjection sends it every 5 s when flag byte 8 bit 0 (two-way keep-alive) is set. RESEARCHLAB does not set it, so nothing changes there.
-- **Aux channel.** The Windows client sends silent audio: 2646- and 1764-byte zero buffers, alternating every 50 ms. We send both every 100 ms. Each has a 5-byte header (`0xC9` + little-endian size).
+- **Capabilities (`0x0015`).** Layout taken from iProjection 4.10 (`docs/IPROJECTION_RE.md` §3c): a 26-byte head, then a record tree. The root is type 0; types 1–8 have a `u8` length, the others a `u16` LE length. Record 3 is the frame size, record 5 the picture encodings (encoding `07/0b` allows 624×416 tiles), record 7 the audio encodings, record 8 the function flags (4 flag bytes, then MaxRectDataSize), record 10 Multi-PC.
+- **EEMP keep-alive (`0x000A`).** A bare 20-byte header. iProjection 4.10 always runs it (mode 2, TCP duplex, 15 s): the first one 15 s after the login is accepted, then whenever 15 s pass without another control message. The two-way keep-alive flag (record 8 byte 3 bit 0) does not change that for this app kind (`docs/IPROJECTION_RE.md` §3d).
+- **Aux channel (audio).** Plain PCM in packets of `0xC9` + `u32` LE size + samples. The format comes from record 7: encoding 2 ("RAWEX") if listed, else encoding 1. RESEARCHLAB: encoding 2, 22.05 kHz 16-bit mono, 44 100 B/s; Windows sends 7276 bytes first, then 2646 and 1764 (60 ms and 40 ms). EBC0E9E5: encoding 1, 22.05 kHz 8-bit mono, 22 050 B/s. LibreMP sends the same durations (165, 60, 40 ms) in the projector's format, as silence: `0x00` for 16-bit, `0x80` for 8-bit (unsigned WAV PCM). The login carries the format in byte 45.
+- **Login connect flags (byte 23).** 1 = pause/resume (record 8 byte 0 bit 2), 2 = audio on, 8 = PicConAuth (record 8 byte 3 bit 7). RESEARCHLAB `0x0b`, EBC0E9E5 `0x03`.
 - **Goodbye.** On stop, Windows sends `0x0104`, and the projector replies `0x0105` and frees the session at once. We do the same. The desktop app also does it when it quits.
   - The reply can take more than 1 s (we measured 0.9 s to 1.24 s). We wait up to 3 s for `0x0105` before we close the sockets. If we close first, the reply arrives at a closed socket and the kernel sends a reset. The projector then treats the session as a lost link and keeps the last picture on screen.
+
+## Run logs (`core/src/log.rs`)
+
+- One file per start: `libremp-<UTC time>-<app|cli>-<pid>.log` in `~/.local/state/libremp/logs/` (macOS
+  `~/Library/Logs/LibreMP`, Windows `%LOCALAPPDATA%\LibreMP\logs`). Unix: dir 0700, file 0600, because the log holds
+  SSIDs, MACs and login bytes. The 50 newest files are kept.
+- Every line has a UTC time (ms) and the thread name. Everything printed before still goes to stderr.
+- Contents: system header (OS, distro, kernel, desktop variables), a network snapshot on every connect try
+  (addresses, routes, neighbours, NetworkManager devices, Wi-Fi list with security, firewall services), the Wi-Fi
+  join command and its answer, the QR record, every TCP connect with its time and OS error, every control
+  message in full hex, every capability record and function flag, the first video frames, every app action,
+  and panics with a backtrace.
+- Secrets: the Wi-Fi password and the keyword never reach the file. The login is logged with an empty keyword
+  field. The projector MAC is logged, because the projector sends it in clear. On Quick Connect projectors the
+  default Wi-Fi password is that MAC.
+- **Call-back catcher.** While casting, LibreMP listens on TCP 3620 and logs anyone who calls in. UDP 3620 is left
+  free for the search, which logs every datagram it receives. iProjection
+  also runs a TCP 3620 listener on the PC (see `docs/IPROJECTION_RE.md` §3b). A firewall can block it.
+  The log also warns when a projector does not report `UniDirectionalTCPConnect`.
 
 ## Video frames (EPRD)
 
 Checked against `windows_perfect_stream.bin`: the reassembled video channel of the Windows session, 106 blocks. `core/tests/frame_builder.rs` rebuilds **all 105 JPEG blocks byte for byte**.
 
 - **Block header.** `EPRD0600` + sender IP + msg id (0) + size. The META block's size is little-endian. The JPEG block's size is big-endian.
-- **META.** A 46-byte display config. Windows sends it once, as the first block. We send it with every whole frame. This was proven on hardware by the old template, and the projector accepts it.
+- **META.** A display config block. As in iProjection (`docs/IPROJECTION_RE.md` §3e), LibreMP sends it only when
+  record 8 byte 0 bit 1 is set, only at the start and when the PC screen size changes. The 46-byte `0xCC` form goes when
+  record 8 byte 3 bit 2 is set, else the 24-byte `0xC8` form (`protocol::meta_block`).
   - Fields (big-endian `u16`): bytes 4–7 are the frame size (1024×768), bytes 24–27 are the PC screen (1600×900), and bytes 28–35 are the picture box (0, 96, 1024, 576).
-  - We send Windows' bytes unchanged. On RESEARCHLAB, changing the PC size or the box had no visible effect (grid and circle tests), except that 1920×1080 looked worse.
+  - LibreMP fills in the real PC screen size and its own picture box (`capture::fit_rect`). On RESEARCHLAB, changing the PC size or the box had no visible effect (grid and circle tests).
 - **Picture size limit.** The projector reports 1024×768 as its frame size (`0x0015`, tag 3), and Windows sends 1024×768. A 1280×800 frame (auth bytes and META changed to match) connected, but the projector showed nothing. So 1024×768 is the limit.
 - **How RESEARCHLAB shows a frame** (grid photo and circle test, 2026-10-01):
   - It shows the whole 1024×768 frame, not just the META box. It cuts about 5.5% off every edge (overscan), so only about (56, 42, 912, 684) is visible.
@@ -47,6 +91,8 @@ Checked against `windows_perfect_stream.bin`: the reassembled video channel of t
 - Compare each new frame with the last one sent, on a 32 px grid.
 - Changed cells in a row form runs. A run with the same columns as the run above it extends that area downward.
 - More than 64 areas: send the whole frame (noise, a video playing). More than 8 areas: greedily merge the pair whose union wastes the least area, until 8 are left. More than 60 % of the screen: send the whole frame.
+- Grow each area like iProjection (`send_tiles`): +16 px on every side, start floored to 16, size rounded up to 16
+  with a 48 minimum, kept inside the frame. JPEG edges then sit on unchanged pixels, so no seam shows.
 - Cut each area into tiles of at most 624×416, or smaller if the projector's encoding record says so. Whole frames are cut the same way, which gives Windows' four tiles. Tiles encode in parallel. Every tile is JPEG quality 90 (4:2:0). There is no size budget. Old code squeezed each tile into Windows' byte sizes, which dropped busy tiles to very low quality. Large frames just send slower. The projector took 413 KB noise frames at about 12 fps.
 - No change: send nothing, but keep the heartbeat and audio going. Every 1 s, send the whole frame anyway, so any lost part heals.
 - Fallback: `LIBREMP_FULL_FRAMES=1` or `--full-frames` sends whole frames every time.
@@ -95,15 +141,23 @@ Checked against `windows_perfect_stream.bin`: the reassembled video channel of t
 
 ## Wi-Fi (`core/src/wifi.rs`)
 
-- Linux uses `nmcli`. A stale saved profile without a key gives "key-mgmt: property is missing". We delete that one profile and retry once. We never delete a profile on any other error.
-- Windows uses `netsh`. The profile is written as a temporary XML file with `connectionMode=manual`, so Windows does not jump to the projector network on its own later. `netsh wlan connect` returns before the join finishes, so we poll `show interfaces`. Keys differ by locale (for example `Status`/`Profil`), so matching is loose.
-- macOS uses `system_profiler` (the `airport` tool is gone since macOS 14) and `networksetup`. `networksetup` exits with 0 even when it fails, so we read its output.
+- Linux uses `nmcli`. The password never goes on its command line (other local users can read that): LibreMP adds or
+  fixes up a `wpa-psk` profile named after the SSID, without the key, then runs `nmcli connection up id <ssid>
+  passwd-file <file>`. The file is new, 0600, in `$XDG_RUNTIME_DIR`, and removed right after. Open networks use
+  `nmcli dev wifi connect`. If the join fails, LibreMP rescans once and tries again.
+- Windows uses `netsh`. The profile is written as a new temporary XML file (unique name, must not exist yet) with `connectionMode=manual`, so Windows does not jump to the projector network on its own later. `netsh wlan connect` returns before the join finishes, so we poll `show interfaces`. Keys differ by locale (for example `Status`/`Profil`), so matching is loose.
+- macOS uses `system_profiler` (the `airport` tool is gone since macOS 14) and `networksetup`. `networksetup` exits with 0 even when it fails, so we read its output. Known risk: `networksetup -setairportnetwork` takes the password on its command line,
+  so another local user could read it while the join runs (a few seconds). macOS has no documented way around this.
 - Restoring the old Wi-Fi does not block, so the app can quit while the OS reconnects.
 
 ## Saved projectors (`core/src/config.rs`)
 
 - `<config dir>/libremp/projectors.json` (mode 0600) holds the name, SSID and last IP.
 - Wi-Fi passwords go to the OS keychain (`keyring`, service `LibreMP`, keyed by SSID or name).
+- The list itself is keyed by SSID, or `name@ip` for a LAN projector with no SSID (`SavedProjector::id`). So two
+  projectors of one model in two rooms keep two entries. A LAN projector that gets a new IP is saved as a new entry.
+- **Forget** asks first, because it also deletes the keychain password. The keychain entry stays while another saved
+  entry still uses the same key.
 - Old files with plain `psk` fields are moved into the keychain when loaded. If the keychain is unavailable, the file is left as it is, so no password is lost.
 
 ## Linux distros (`scripts/install-linux.sh`, CI job `linux-distros`)

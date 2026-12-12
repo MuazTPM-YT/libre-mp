@@ -110,7 +110,7 @@ impl PortalStream {
         )
         .map_err(|e| format!("no ScreenCast portal: {e}"))?;
 
-        eprintln!("[*] Waiting for you to allow screen sharing...");
+        logln!("[*] Waiting for you to allow screen sharing...");
         let session = create_session(&conn, &proxy).map_err(classify)?;
         let token = load_restore_token();
         select_sources(&conn, &proxy, &session, token.as_deref()).map_err(classify)?;
@@ -234,7 +234,7 @@ fn select_sources(
     if modes & 2 != 0 {
         options.insert("cursor_mode", Value::from(2_u32));
     } else {
-        eprintln!("[*] Desktop cannot draw the pointer into shared frames (cursor modes {modes}); casting without it");
+        logln!("[*] Desktop cannot draw the pointer into shared frames (cursor modes {modes}); casting without it");
     }
     // 2 = PERSISTENT: remember this choice so the next run does not ask again.
     options.insert("persist_mode", Value::from(2_u32));
@@ -296,7 +296,7 @@ fn load_restore_token() -> Option<String> {
 fn save_restore_token(token: &str) {
     if let Some(p) = restore_token_path() {
         if let Err(e) = crate::config::write_private(&p, token.as_bytes()) {
-            eprintln!("[*] Could not save the screen-share choice: {e}");
+            logln!("[*] Could not save the screen-share choice: {e}");
         }
     }
 }
@@ -351,7 +351,7 @@ fn spawn_pipewire(
                 if let Ok((MediaType::Video, MediaSubtype::Raw)) = format_utils::parse_format(param) {
                     let _ = info.parse(param);
                     let size = info.size();
-                    eprintln!("[+] Screen share: {}x{} {:?}", size.width, size.height, info.format());
+                    logln!("[+] Screen share: {}x{} {:?}", size.width, size.height, info.format());
                 }
             })
             .process({

@@ -73,13 +73,37 @@ pub fn parse_deobfuscated(d: &[u8]) -> Option<EpsonQr> {
         return None;
     }
 
+    // whole record in log, wi-fi password text masked as '*'
+    let mut shown = d.to_vec();
+    for pw in fields.iter().filter(|f| is_mac_hex(f)).map(|f| f.as_bytes()) {
+        if let Some(at) = shown.windows(pw.len()).position(|w| w == pw) {
+            shown[at..at + pw.len()].fill(b'*');
+        }
+    }
+    let named: Vec<&str> = fields.iter().map(|f| if is_mac_hex(f) { "<password redacted>" } else { f.as_str() }).collect();
+    logln!("[qr] epson record, {} bytes, xor removed: {}; ip {ip}, fields {named:?}", d.len(), crate::log::hex(&shown));
+
     Some(EpsonQr { ip, fields })
 }
 
 // read epson qr from photo bytes (png, jpeg)
 pub fn parse_from_image_bytes(bytes: &[u8]) -> Option<EpsonQr> {
-    let luma = image::load_from_memory(bytes).ok()?.to_luma8();
+    let luma = load_luma(bytes)?;
     parse_from_luma(luma.width() as usize, luma.height() as usize, &luma)
+}
+
+// biggest photo side we decode; 16384 covers 200 MP phone shots
+const MAX_PHOTO_SIDE: u32 = 16384;
+
+// photo to gray. size and memory capped first, so a tiny file that claims a huge picture cannot eat ram
+fn load_luma(bytes: &[u8]) -> Option<image::GrayImage> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PHOTO_SIDE);
+    limits.max_image_height = Some(MAX_PHOTO_SIDE);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    reader.limits(limits);
+    Some(reader.decode().ok()?.to_luma8())
 }
 
 // read epson qr from rgb frame (camera)
@@ -187,4 +211,29 @@ fn extract_ascii_fields(d: &[u8]) -> Vec<String> {
 // 12 hex digits = mac
 fn is_mac_hex(s: &str) -> bool {
     s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 24-bit bottom-up bmp of w x h gray pixels
+    fn bmp(w: u32, h: u32) -> Vec<u8> {
+        let row = (w * 3).next_multiple_of(4);
+        let mut b = b"BM".to_vec();
+        for v in [54 + row * h, 0, 54, 40, w, h] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&[1, 0, 24, 0]);
+        b.extend_from_slice(&[0u8; 24]);
+        b.resize(54 + (row * h) as usize, 0x80);
+        b
+    }
+
+    // photo bigger than any phone camera is refused before decode, small one loads
+    #[test]
+    fn photo_size_is_capped() {
+        assert!(load_luma(&bmp(64, 64)).is_some());
+        assert!(load_luma(&bmp(MAX_PHOTO_SIDE + 1, 1)).is_none());
+    }
 }

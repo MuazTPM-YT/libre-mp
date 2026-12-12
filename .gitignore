@@ -19,3 +19,6 @@ projectors.json
 
 # Local secrets
 .env
+
+# LibreMP run logs (one file per start)
+/logs/
