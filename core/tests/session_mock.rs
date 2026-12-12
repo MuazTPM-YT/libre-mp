@@ -47,6 +47,8 @@ struct Seen {
     video: Vec<u8>,
     goodbye: bool,
     keepalives: usize,
+    // 36-byte identifiers seen on 3621
+    identifiers: usize,
 }
 
 // 0x0015 payload: mac, zero head to 26, root record (type 0, u16 le length, 1 byte), one child: type 8 with
@@ -63,8 +65,8 @@ fn caps_payload(keepalive: bool) -> Vec<u8> {
 }
 
 // serve one session. status 0 = accept login, else refuse with 0x0103 (category 4, cause 3: keyword).
-// caps = also send 0x0015 with keep-alive flag
-fn fake_projector(status: u8, keepalive: bool) -> Arc<Mutex<Seen>> {
+// caps = also send 0x0015 with keep-alive flag. ident = 0x0102 byte 5 bit 3, "send the 3621 identifier"
+fn fake_projector(status: u8, keepalive: bool, ident: bool) -> Arc<Mutex<Seen>> {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let control = TcpListener::bind((LOCAL, 3620)).expect("port 3620 free");
     let video = TcpListener::bind((LOCAL, 3621)).expect("port 3621 free");
@@ -102,6 +104,7 @@ fn fake_projector(status: u8, keepalive: bool) -> Arc<Mutex<Seen>> {
         // iProjection never reads byte 30 of 0x0102, so junk there must not refuse
         let mut reply = vec![0u8; 40];
         reply[30] = 0x5a;
+        reply[5] = if ident { 0x08 } else { 0 };
         auth.write_all(&eemp(0x0102, &reply)).unwrap();
         thread::sleep(Duration::from_millis(300));
         auth.write_all(&eemp(0x010E, &[])).unwrap();
@@ -133,9 +136,21 @@ fn fake_projector(status: u8, keepalive: bool) -> Arc<Mutex<Seen>> {
     thread::spawn(move || {
         for _ in 0..2 {
             let Ok((mut c, _)) = video.accept() else { return };
-            let mut init = [0u8; 36];
-            c.read_exact(&mut init).unwrap();
-            let is_video = init[28] == 0;
+            // identifier = EPRD head with 0xD0 at 20, channel at 28; without one, audio starts with 0xC9
+            let mut head = [0u8; 21];
+            c.read_exact(&mut head).unwrap();
+            let is_video = if head[20] == 0xd0 {
+                let mut rest = [0u8; 15];
+                c.read_exact(&mut rest).unwrap();
+                s.lock().unwrap().identifiers += 1;
+                rest[7] == 0
+            } else {
+                let video = head[0] != 0xc9;
+                if video {
+                    s.lock().unwrap().video.extend_from_slice(&head);
+                }
+                video
+            };
             let s = s.clone();
             thread::spawn(move || {
                 let mut buf = [0u8; 65536];
@@ -220,7 +235,7 @@ fn blocks(stream: &[u8]) -> Vec<(bool, u32, u32)> {
 #[test]
 fn fake_projector_session() {
     // accept: stream starts whole, then small parts, then goodbye
-    let seen = fake_projector(0, false);
+    let seen = fake_projector(0, false, true);
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
     let caster = thread::spawn(move || {
@@ -243,6 +258,7 @@ fn fake_projector_session() {
     let seen = seen.lock().unwrap();
     assert!(seen.goodbye, "client sends 0x0104 on stop");
     assert_eq!(seen.keepalives, 0, "first 0x000A comes 15 s after login, like iProjection");
+    assert_eq!(seen.identifiers, 2, "identifier on both 3621 channels when 0x0102 asks");
     let b = blocks(&seen.video);
     assert_eq!(b[0], (true, 4, 1024 * 768), "first frame whole, with meta");
     let partial: Vec<_> = b[1..].iter().filter(|x| x.2 < 1024 * 768).collect();
@@ -250,8 +266,9 @@ fn fake_projector_session() {
     assert!(partial.iter().all(|x| !x.0 && x.2 <= 2 * 64 * 32), "parts small, no meta: {b:?}");
     drop(seen);
 
-    // iProjection sends 0x000A 15 s after login whatever the flag says; this projector also reports the flag
-    let seen = fake_projector(0, true);
+    // iProjection sends 0x000A 15 s after login whatever the flag says; this projector also reports the flag.
+    // its 0x0102 does not ask for the identifier (EB-536Wi, PowerLite 4650)
+    let seen = fake_projector(0, true, false);
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
     let caster = thread::spawn(move || {
@@ -266,10 +283,12 @@ fn fake_projector_session() {
     running.store(false, Ordering::Relaxed);
     assert_eq!(caster.join().unwrap(), Ok(()));
     assert!(seen.lock().unwrap().goodbye);
+    assert_eq!(seen.lock().unwrap().identifiers, 0, "no identifier unless 0x0102 asks");
+    assert!(blocks(&seen.lock().unwrap().video).len() > 1, "video still told apart from audio");
     thread::sleep(Duration::from_millis(300));
 
     // refuse: stops at once with rejected kind
-    let _seen = fake_projector(1, false);
+    let _seen = fake_projector(1, false, true);
     let running = AtomicBool::new(true);
     let opts = CastOptions { projector_ip: Some(LOCAL), give_up_after: Some(3), ..Default::default() };
     let err = run_with(&opts, &mut MovingSquare(0), &running, &mut |_| {}).unwrap_err();

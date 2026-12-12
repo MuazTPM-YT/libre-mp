@@ -925,6 +925,9 @@ impl EpsonClient {
             logln!("[*]    No auth reply (projector may be busy)");
         }
         let mut msgs = ctl.take();
+        // 0x0102 byte 5 bit 3: projector wants the 36-byte identifier on 3621 (AnalyzeEconData PJCON:0x7a14c).
+        // no 0x0102 seen: send it, as before
+        let identifier = msgs.iter().find(|(c, _)| *c == CMD_AUTH_OK).is_none_or(|(_, p)| p.get(5).is_some_and(|b| b & 8 != 0));
         // 0x0102 = accepted (iProjection reads no status byte in it); 0x0103 = refused
         for (cmd, p) in &msgs {
             logln!("[+]    Auth reply cmd=0x{cmd:04x}, {} bytes", p.len() + 20);
@@ -966,11 +969,12 @@ impl EpsonClient {
         logln!("[*] 2. Opening video channels on port {PORT_VIDEO}...");
         std::thread::sleep(Duration::from_millis(300));
         let mut s_video = open(proj_ip, PORT_VIDEO)?;
-        send(&mut s_video, "video channel init", &video_init(my_ip, 0))?;
-        logln!("[+]    Video channel OPEN (byte28=0x00)");
         let mut s_aux = open(proj_ip, PORT_VIDEO)?;
-        send(&mut s_aux, "aux channel init", &video_init(my_ip, 1))?;
-        logln!("[+]    Aux channel OPEN (byte28=0x01)");
+        if identifier {
+            send(&mut s_video, "video channel identifier", &video_init(my_ip, 0))?;
+            send(&mut s_aux, "aux channel identifier", &video_init(my_ip, 1))?;
+        }
+        logln!("[+]    Video and aux channels open (identifier sent: {identifier})");
 
         // ── 5. Wait for 0x0016 ───────────────────────────────────────────
         logln!("[*] 3. Waiting for 0x0016 streaming signal...");
