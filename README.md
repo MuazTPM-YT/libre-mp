@@ -64,6 +64,9 @@ Each start writes a log to `~/.local/state/libremp/logs/` (macOS `~/Library/Logs
 - Windows and macOS are built and unit-tested in CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Casting to real hardware from Windows and macOS still needs a person with a projector to try it.
 - If a projector shows broken or stale areas, force whole frames: start the app with `LIBREMP_FULL_FRAMES=1`, or pass `--full-frames` to the CLI.
 
+### Testing on a real projector
+[`docs/HARDWARE_TESTS.md`](docs/HARDWARE_TESTS.md) lists what to try on each projector and which log line proves it worked.
+
 ### Checking screen capture without a projector
 ```bash
 cargo run --release -p libremp-core --example portal_probe out.png
