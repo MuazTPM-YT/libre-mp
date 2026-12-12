@@ -112,7 +112,7 @@ export function SettingsModal({ isOpen, onClose, settings, onApply }: Props) {
       <div className="lm-setting">
         <div>
           <strong id="lm-projector-type">Projector type</strong>
-          <span>Keep Automatic. Pick Older only if casting fails on a projector made for EasyMP Network Projection.</span>
+          <span>Keep Automatic unless casting fails.</span>
         </div>
         <Segmented
           labelledBy="lm-projector-type"
