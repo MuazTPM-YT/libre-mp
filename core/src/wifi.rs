@@ -336,8 +336,22 @@ pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
             ssid = xml_escape(ssid),
             pw = xml_escape(pw)
         );
-        let path = std::env::temp_dir().join("libremp_wifi_profile.xml");
-        std::fs::write(&path, xml).map_err(|e| format!("Could not write the Wi-Fi profile: {e}"))?;
+        // password sits in this file till netsh reads it: per-user temp dir, fresh unique name, never an existing
+        // file or link (create_new), removed right after
+        use std::io::Write;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("libremp-wifi-{}-{nanos}.xml", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("Could not write the Wi-Fi profile: {e}"))?;
+        if let Err(e) = file.write_all(xml.as_bytes()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("Could not write the Wi-Fi profile: {e}"));
+        }
+        drop(file);
         let added = cmd("netsh").args(["wlan", "add", "profile", &format!("filename={}", path.display())]).output();
         let _ = std::fs::remove_file(&path);
         let added = added.map_err(|e| format!("Could not run netsh: {e}"))?;
