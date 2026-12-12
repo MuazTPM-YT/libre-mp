@@ -201,12 +201,14 @@ button, .lm-toolbar, .lm-group-head, .lm-switch, .lm-seg { -webkit-user-select: 
   box-shadow: var(--card-shadow);
   padding: 24px;
 }
-.lm-status-head { display: flex; align-items: center; gap: 10px; }
+/* top-aligned: a long name wraps the title, dot and spinner stay on line one */
+.lm-status-head { display: flex; align-items: flex-start; gap: 10px; }
+.lm-status-head > .lm-spin { flex-shrink: 0; margin-top: 3px; }
 .lm-status-title { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.015em; line-height: 1.2; }
 .lm-status-text { margin: 6px 0 0; color: var(--secondary); max-width: 560px; }
 .lm-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
 
-.lm-live-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
+.lm-live-dot { width: 10px; height: 10px; margin-top: 8px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
 
 .lm-callout {
   display: flex;

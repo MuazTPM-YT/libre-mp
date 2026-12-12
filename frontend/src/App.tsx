@@ -61,7 +61,7 @@ interface Target {
 
 type Status =
   | { kind: 'idle' }
-  | { kind: 'working'; target: Target; detail: string; cancellable: boolean }
+  | { kind: 'working'; target: Target; detail: string; cancellable: boolean; reconnecting?: boolean }
   | { kind: 'casting'; target: Target }
   | { kind: 'error'; message: string; target?: Target; rejected?: boolean };
 
@@ -253,7 +253,14 @@ function App() {
         setStatus({ kind: 'casting', target: t });
         remember(t, payload.projector);
       } else {
-        setStatus({ kind: 'working', target: t, detail: phaseText(payload, t.name), cancellable: true });
+        // stays 'reconnecting' through the retry attempts, till casting again
+        setStatus((prev) => ({
+          kind: 'working',
+          target: t,
+          detail: phaseText(payload, t.name),
+          cancellable: true,
+          reconnecting: payload.phase === 'reconnecting' || (prev.kind === 'working' && !!prev.reconnecting),
+        }));
       }
     });
     const offEnd = listen<CastEnd>('cast-end', ({ payload }) => {
@@ -285,7 +292,12 @@ function App() {
       if (!reachable) {
         if (!t.joinWifi) throw new Error(`${t.name} is not answering at ${t.ip}. Check that it is on and on this network.`);
         // joining cannot be cancelled halfway, or the os may end up on the wrong network
-        setStatus({ kind: 'working', target: t, detail: `Joining ${t.name}’s Wi-Fi…`, cancellable: false });
+        setStatus({
+          kind: 'working',
+          target: t,
+          detail: `Joining ${t.name}’s Wi-Fi… This step cannot be cancelled.`,
+          cancellable: false,
+        });
         await invoke('connect_to_wifi', { ssid: t.ssid, password: t.password || null });
         if (stale()) return false;
       }
@@ -408,6 +420,9 @@ function App() {
     }));
   const savedRows = saved.filter((p) => matches(query, p.name, p.ssid));
 
+  // error tied to one projector: card offers a retry for it first
+  const failed = status.kind === 'error' && status.target ? { target: status.target, rejected: !!status.rejected } : null;
+
   const connectButton = (onClick: () => void, label: string) => (
     <button type="button" className="lm-btn" disabled={busy} onClick={onClick} aria-label={label}>
       Connect
@@ -487,7 +502,9 @@ function App() {
               <>
                 <div className="lm-status-head">
                   <LoaderCircle size={20} className="lm-spin" aria-hidden="true" />
-                  <h1 className="lm-status-title">Connecting to {status.target.name}</h1>
+                  <h1 className="lm-status-title">
+                    {status.reconnecting ? 'Reconnecting' : 'Connecting'} to {status.target.name}
+                  </h1>
                 </div>
                 <p className="lm-status-text">{status.detail}</p>
                 <div className="lm-actions">
@@ -498,10 +515,14 @@ function App() {
               </>
             ) : (
               <>
-                <h1 className="lm-status-title">Connect to a Projector</h1>
-                <p className="lm-status-text">
-                  Scan the QR code on the projector’s network screen. LibreMP joins the projector and starts casting.
-                </p>
+                <h1 className="lm-status-title">
+                  {failed ? `Could not connect to ${failed.target.name}` : 'Connect to a Projector'}
+                </h1>
+                {!failed && (
+                  <p className="lm-status-text">
+                    Scan the QR code on the projector’s network screen. LibreMP joins the projector and starts casting.
+                  </p>
+                )}
                 {status.kind === 'error' && (
                   <div className="lm-callout" role="alert">
                     <CircleAlert size={16} />
@@ -509,20 +530,19 @@ function App() {
                   </div>
                 )}
                 <div className="lm-actions">
-                  {status.kind === 'error' && status.rejected && status.target ? (
+                  {failed?.rejected && (
                     <button type="button" className="lm-btn large primary" onClick={() => setSheet('keyword')}>
                       Enter Keyword…
                     </button>
-                  ) : (
-                    <button type="button" className="lm-btn large primary" onClick={() => setSheet('scan')}>
-                      <Camera size={16} /> Scan QR Code
-                    </button>
                   )}
-                  {status.kind === 'error' && status.target && !status.rejected && (
-                    <button type="button" className="lm-btn large" onClick={() => connect(status.target!)}>
+                  {failed && !failed.rejected && (
+                    <button type="button" className="lm-btn large primary" onClick={() => connect(failed.target)}>
                       Try Again
                     </button>
                   )}
+                  <button type="button" className={`lm-btn large ${failed ? '' : 'primary'}`.trim()} onClick={() => setSheet('scan')}>
+                    <Camera size={16} /> Scan QR Code
+                  </button>
                   <button type="button" className="lm-btn large" onClick={() => uploadRef.current?.click()}>
                     Choose Photo…
                   </button>
