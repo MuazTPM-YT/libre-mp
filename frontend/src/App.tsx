@@ -574,7 +574,11 @@ function App() {
                 projectorRows.map(renderRow)
               ) : (
                 <p className="lm-empty">
-                  {scanning ? 'Searching…' : 'No projectors found. Scan the projector’s QR code instead.'}
+                  {query
+                    ? `No projectors match “${query}”.`
+                    : scanning
+                      ? 'Searching…'
+                      : 'No projectors found. Scan the projector’s QR code instead.'}
                 </p>
               )}
             </div>
