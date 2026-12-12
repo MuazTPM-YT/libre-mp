@@ -694,10 +694,10 @@ pub fn auth_payload(
         t
     };
 
-    // items: user block (ip, 0x0C=0, 0x01="PC", 0x0B=0, 0x1C empty; 0x0B is a fixed tag, not a length),
+    // items: UserID 5 (ip, 0x0C=0, 0x01="PC", 0x0B=0, 0x1C empty; 0x0B is a fixed tag, not a length),
     // projector list (one entry: mac, ip, name), max users, mpp version, delivery flags
     let mut items: Vec<Vec<u8>> = Vec::new();
-    let mut user = hex::decode("380000000200000004000000").unwrap();
+    let mut user = hex::decode("05000000380000000200000004000000").unwrap();
     user.extend_from_slice(&my);
     user.extend_from_slice(&hex::decode("0c0000000400000000000000010000000400000050004300").unwrap());
     user.extend_from_slice(&hex::decode("0b00000004000000000000001c00000000000000").unwrap());
@@ -720,7 +720,7 @@ pub fn auth_payload(
     items.push(tlv(0x26, &[bit(2), bit(3)]));
 
     let body: usize = items.iter().map(Vec::len).sum();
-    let mut p = eemp_header(my_ip, 0x0101, (74 + 8 + body) as u32);
+    let mut p = eemp_header(my_ip, 0x0101, (74 + 4 + body) as u32);
     // connect header (CEasyCommand::MakeReqConnect): 23 flags, 44 audio on, 45 audio format; rest as windows sent
     let mut head =
         hex::decode("0101000000380f000000000000ffffff0000000000020f0b0004000320200001ff00ff00ff00000810000000010e0000").unwrap();
@@ -738,9 +738,8 @@ pub fn auth_payload(
     }
     p.extend_from_slice(&keyword_field);
     p.extend_from_slice(&proj);
-    // list length counts the item count and the items, not itself
-    p.extend_from_slice(&((4 + body) as u32).to_le_bytes());
-    p.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    // ext section (GetCreateExtSectionData): u32 total of the items, then the items; no item count
+    p.extend_from_slice(&(body as u32).to_le_bytes());
     items.iter().for_each(|i| p.extend_from_slice(i));
     p
 }

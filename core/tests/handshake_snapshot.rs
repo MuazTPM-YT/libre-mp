@@ -182,14 +182,15 @@ fn login_follows_projector_multi_pc_record() {
     assert_eq!(&ebc[248..], &unhex("26000000080000000000000000000000")[..], "deliver and thumbnail bits are 0");
 }
 
-// no moderator bit (or no record 10): iProjection leaves 0x0D out, so the count and lengths shrink
+// no moderator bit (or no record 10): iProjection leaves 0x0D out, so the lengths shrink. the ext section
+// has no item count: the u32 after its length is the UserID tag 5, whatever the item count
 #[test]
 fn login_without_moderator_bit_drops_version_field() {
     let caps = ProjectorCaps { multi_pc: Some(MultiPc { flags: 0x01, max_version: 5, ..Default::default() }), ..Default::default() };
     let p = auth_payload(MY_IP, PROJ_IP, &MAC, b"X", None, &caps);
     assert_eq!(p.len(), 252);
     assert_eq!(&p[16..20], &232u32.to_le_bytes(), "eemp length");
-    assert_eq!(&p[94..102], &[154, 0, 0, 0, 4, 0, 0, 0], "list length and item count");
+    assert_eq!(&p[94..102], &[154, 0, 0, 0, 5, 0, 0, 0], "ext length and UserID tag");
     assert!(!p.windows(8).any(|w| w == [0x0d, 0, 0, 0, 4, 0, 0, 0]));
 }
 

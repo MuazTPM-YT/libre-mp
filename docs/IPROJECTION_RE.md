@@ -218,9 +218,11 @@ Decompiled with REA 6.8.0 + Ghidra 12.1.4 (`EMP_PJCON.dll`, `EMP_NMANG.dll`), ch
    `PrepareConnectMaxUserNum`, `0x18027ff70`: the search reply's value, else the smallest record-10 max users),
    item **`0x0D` = min(max version, 3) only when `+0x6a8` bit 2 is set**, and item `0x26` = (`0x1000` if deliver,
    `0x1000` if thumbnail) for a single projector. LibreMP copied RESEARCHLAB's `0x0D = 2`; EBC0E9E5 supports only 1.
-5. **Login item list** — Observed. After the projector address: u32 list length (counts the item count and items),
-   u32 item count, then items: user block (`0x38` = size without its own field), projector list (tag 4), `0x0F`,
-   `0x0D`, `0x26`. LibreMP now builds these from the projector's record 10; RESEARCHLAB's bytes are unchanged.
+5. **Login item list** — Observed. After the projector address: u32 total size of the items, then items
+   `u32 tag, u32 len, data` with **no item count** (`GetCreateExtSectionData` PJCON:0x2eba6; the parser
+   `AnalysisExtData` loops until the size is used up). Items: UserID (tag 5, len `0x38`), projector list (tag 4),
+   `0x0F`, `0x0D`, `0x26`. LibreMP once wrote the item count where tag 5 goes; with all 5 items the bytes match,
+   so the RESEARCHLAB capture hid it. Without `0x0D` it wrote 4 (PJList) instead of 5 (UserID). Fixed 2026-12-12.
 
 ## 3d. Everything else the login and session depend on (checked 2026-11-20)
 
