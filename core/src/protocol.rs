@@ -925,19 +925,9 @@ impl EpsonClient {
             logln!("[*]    No auth reply (projector may be busy)");
         }
         let mut msgs = ctl.take();
-        // 0x0102 byte 51 (payload 30) = 0 means ok
+        // 0x0102 = accepted (iProjection reads no status byte in it); 0x0103 = refused
         for (cmd, p) in &msgs {
             logln!("[+]    Auth reply cmd=0x{cmd:04x}, {} bytes", p.len() + 20);
-            if *cmd == CMD_AUTH_OK {
-                logln!("[*]    Login reply status byte (payload 30): {:?} (0 = accepted)", p.get(30));
-            }
-            if *cmd == CMD_AUTH_OK && p.len() > 30 && p[30] != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "The projector refused the connection. If it shows a 4-digit keyword, enter it. \
-                     Another device may also be presenting.",
-                ));
-            }
             if *cmd == CMD_AUTH_REJECT {
                 let word = |at: usize| p.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
                 let (category, cause) = (word(4), word(8));

@@ -62,7 +62,8 @@ fn caps_payload(keepalive: bool) -> Vec<u8> {
     p
 }
 
-// serve one session. status 0 = accept login, else refuse. caps = also send 0x0015 with keep-alive flag
+// serve one session. status 0 = accept login, else refuse with 0x0103 (category 4, cause 3: keyword).
+// caps = also send 0x0015 with keep-alive flag
 fn fake_projector(status: u8, keepalive: bool) -> Arc<Mutex<Seen>> {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let control = TcpListener::bind((LOCAL, 3620)).expect("port 3620 free");
@@ -87,16 +88,21 @@ fn fake_projector(status: u8, keepalive: bool) -> Arc<Mutex<Seen>> {
         }
         drop(reg);
 
-        // auth: status byte 30, then status query, ready, stream go
+        // auth: 0x0102 or 0x0103, then status query, ready, stream go
         let (mut auth, _) = control.accept().unwrap();
         auth.set_nodelay(true).unwrap();
         wait_cmd(&mut auth, 0x0101);
-        let mut reply = vec![0u8; 40];
-        reply[30] = status;
-        auth.write_all(&eemp(0x0102, &reply)).unwrap();
         if status != 0 {
+            let mut refuse = vec![0u8; 12];
+            refuse[4] = 4;
+            refuse[8] = 3;
+            auth.write_all(&eemp(0x0103, &refuse)).unwrap();
             return;
         }
+        // iProjection never reads byte 30 of 0x0102, so junk there must not refuse
+        let mut reply = vec![0u8; 40];
+        reply[30] = 0x5a;
+        auth.write_all(&eemp(0x0102, &reply)).unwrap();
         thread::sleep(Duration::from_millis(300));
         auth.write_all(&eemp(0x010E, &[])).unwrap();
         assert!(wait_cmd(&mut auth, 0x0108), "client answers status query");
