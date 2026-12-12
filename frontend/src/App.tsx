@@ -15,6 +15,7 @@ import { PasswordModal } from './components/PasswordModal';
 import { ManualConnectModal } from './components/ManualConnectModal';
 import { LiveScanModal, type QrResult } from './components/LiveScanModal';
 import { KeywordModal } from './components/KeywordModal';
+import { Modal } from './components/Modal';
 
 interface WifiNetwork {
   ssid: string;
@@ -145,6 +146,9 @@ function App() {
   const [sheet, setSheet] = useState<null | 'settings' | 'help' | 'manual' | 'scan' | 'keyword'>(null);
   const [passwordFor, setPasswordFor] = useState<Target | null>(null);
   const [passwordError, setPasswordError] = useState<string | null>(null);
+  // kept after close so the title does not blank during the exit fade
+  const [forgetting, setForgetting] = useState<SavedProjector | null>(null);
+  const [forgetOpen, setForgetOpen] = useState(false);
 
   const uploadRef = useRef<HTMLInputElement>(null);
   const scanningRef = useRef(false);
@@ -551,7 +555,10 @@ function App() {
                         type="button"
                         className="lm-icon-btn"
                         disabled={busy}
-                        onClick={() => forget(p)}
+                        onClick={() => {
+                          setForgetting(p);
+                          setForgetOpen(true);
+                        }}
                         title="Forget"
                         aria-label={`Forget ${name}, ${where}`}
                       >
@@ -655,6 +662,32 @@ function App() {
           if (ok) setPasswordFor(null);
           else setPasswordError('Could not join. Check the password and try again.');
         }}
+      />
+
+      <Modal
+        isOpen={forgetOpen}
+        onClose={() => setForgetOpen(false)}
+        onSubmit={() => {
+          if (forgetting) forget(forgetting);
+          setForgetOpen(false);
+        }}
+        title={`Forget “${forgetting ? forgetting.name || projName(forgetting.ssid) : ''}”?`}
+        text={
+          forgetting?.ssid
+            ? 'LibreMP removes it from Saved and deletes its Wi-Fi password from the system keychain. You cannot undo this.'
+            : 'LibreMP removes it from Saved. You cannot undo this.'
+        }
+        footer={
+          <>
+            {/* safe choice gets focus first */}
+            <button type="button" className="lm-btn" autoFocus onClick={() => setForgetOpen(false)}>
+              Cancel
+            </button>
+            <button type="submit" className="lm-btn destructive">
+              Forget
+            </button>
+          </>
+        }
       />
 
       <Toast toast={toast} onDismiss={dismissToast} />
