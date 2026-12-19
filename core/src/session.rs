@@ -7,9 +7,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::capture::{self, FrameGrabber};
+use crate::capture::{self, FrameGrabber, Layout};
 use crate::protocol::{self, VideoTile};
-use crate::{STREAM_H, STREAM_W};
 
 const TARGET_FPS: u64 = 24;
 // silent audio slice cadence on aux channel, same as windows client
@@ -37,6 +36,8 @@ pub struct CastOptions {
     // listen on tcp/udp 3620 while casting and log projector call-backs (diagnostic only)
     pub catch_callback: bool,
     pub dialect: protocol::Dialect,
+    // stretch the screen over the whole picture, no bars (shape not kept)
+    pub fill: bool,
 }
 
 // cast progress, told to ui
@@ -145,7 +146,7 @@ pub fn run_with(
             };
         failures = 0;
         on_event(CastEvent::Casting { projector: client.name.clone() });
-        let reason = stream(&mut client, grabber, running, full_only);
+        let reason = stream(&mut client, grabber, running, full_only, opts.fill);
         if !running.load(Ordering::Relaxed) {
             logln!("\n[*] Stop requested, disconnecting...");
             client.disconnect();
@@ -181,8 +182,8 @@ pub fn tile_limit(reported: Option<(u16, u16)>) -> (u16, u16) {
 }
 
 // jpeg each tile on its own thread; whole frame encodes ~4x faster
-fn encode_all(screen: &[u8], rects: &[Rect]) -> Vec<Vec<u8>> {
-    let one = |r: &Rect| capture::encode_tile(screen, r.x, r.y, r.w, r.h);
+fn encode_all(screen: &[u8], layout: Layout, rects: &[Rect]) -> Vec<Vec<u8>> {
+    let one = |r: &Rect| capture::encode_tile(screen, layout, r.x, r.y, r.w, r.h);
     if rects.len() < 2 {
         return rects.iter().map(one).collect();
     }
@@ -194,10 +195,24 @@ fn encode_all(screen: &[u8], rects: &[Rect]) -> Vec<Vec<u8>> {
 }
 
 // keep session alive, grab, send whole or changed parts, hold fps
-fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, running: &AtomicBool, full_only: bool) -> String {
+fn stream(
+    client: &mut protocol::EpsonClient,
+    grabber: &mut dyn FrameGrabber,
+    running: &AtomicBool,
+    full_only: bool,
+    fill: bool,
+) -> String {
     let my_ip = client.my_ip;
     let tile = tile_limit(client.caps.max_tile);
-    let whole = split_tile(&Rect { x: 0, y: 0, w: STREAM_W as u16, h: STREAM_H as u16 }, tile);
+    let (fw, fh) = client.caps.frame_size();
+    let layout = Layout { w: fw as u32, h: fh as u32, fill };
+    let fit = match (fill, layout.measured()) {
+        (true, _) => "fill",
+        (false, true) => "measured RESEARCHLAB fit",
+        (false, false) => "square-pixel fit",
+    };
+    logln!("[cast] frame {fw}x{fh}, {fit}");
+    let whole = split_tile(&Rect { x: 0, y: 0, w: fw, h: fh }, tile);
     let frame_budget = Duration::from_micros(1_000_000 / TARGET_FPS);
     let mut last_audio = Instant::now();
     let mut last_heartbeat = Instant::now();
@@ -239,7 +254,8 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
                 continue;
             }
 
-            let Some(screen) = grabber.grab() else {
+            // wrong size = grabber bug; skip it, never slice past the buffer
+            let Some(screen) = grabber.grab(layout).filter(|s| s.len() == layout.bytes()) else {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             };
@@ -250,9 +266,9 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
 
             let plan = match &prev {
                 _ if new_display => Plan::Full,
-                Some(p) if !full_only && last_full.elapsed() < FULL_REFRESH => match dirty_rects(p, &screen) {
+                Some(p) if !full_only && last_full.elapsed() < FULL_REFRESH => match dirty_rects(p, &screen, layout) {
                     Some(r) if r.is_empty() => Plan::Skip,
-                    Some(r) => Plan::Partial(send_tiles(&r, tile)),
+                    Some(r) => Plan::Partial(send_tiles(&r, tile, layout)),
                     None => Plan::Full,
                 },
                 _ => Plan::Full,
@@ -267,10 +283,10 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
                 Plan::Partial(rects) => Some((rects.as_slice(), false)),
             };
             let frame = parts.map(|(rects, with_meta)| {
-                let jpegs = encode_all(&screen, rects);
+                let jpegs = encode_all(&screen, layout, rects);
                 let tiles: Vec<VideoTile> =
                     rects.iter().zip(&jpegs).map(|(r, jpeg)| VideoTile { jpeg, x: r.x, y: r.y, w: r.w, h: r.h }).collect();
-                let meta = with_meta.then(|| display_meta(&client.caps, screen_size)).flatten();
+                let meta = with_meta.then(|| display_meta(&client.caps, screen_size, layout)).flatten();
                 protocol::build_video_frame(my_ip, &tiles, meta.as_deref())
             });
             if frame.is_some() && new_display {
@@ -319,24 +335,25 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
     reason
 }
 
-// META for this pc screen: frame size, screen size, where fit_rect put the picture
-fn display_meta(caps: &protocol::ProjectorCaps, screen: Option<(u32, u32)>) -> Option<Vec<u8>> {
-    let (sw, sh) = screen.unwrap_or((STREAM_W, STREAM_H));
-    let (x, y, w, h) = capture::fit_rect(sw, sh);
+// META for this pc screen: frame size, screen size, where layout.fit put the picture
+fn display_meta(caps: &protocol::ProjectorCaps, screen: Option<(u32, u32)>, layout: Layout) -> Option<Vec<u8>> {
+    let (sw, sh) = screen.unwrap_or((layout.w, layout.h));
+    let (x, y, w, h) = layout.fit(sw, sh);
     let u = |v: u32| v.min(u16::MAX as u32) as u16;
-    protocol::meta_block(caps, (u(STREAM_W), u(STREAM_H)), (u(sw), u(sh)), (u(x), u(y), u(w), u(h)))
+    protocol::meta_block(caps, (u(layout.w), u(layout.h)), (u(sw), u(sh)), (u(x), u(y), u(w), u(h)))
 }
 
-// changed areas between two rgb frames, in 32 px cells (send_tiles pads and cuts them). empty = no change, none = send whole frame
-pub fn dirty_rects(prev: &[u8], cur: &[u8]) -> Option<Vec<Rect>> {
-    let (w, h) = (STREAM_W as usize, STREAM_H as usize);
-    if prev.len() != cur.len() || cur.len() != w * h * 3 {
+// changed areas between two rgb frames, in 32 px cells, last row/column cut at the edge (send_tiles pads and
+// cuts them). empty = no change, none = send whole frame
+pub fn dirty_rects(prev: &[u8], cur: &[u8], layout: Layout) -> Option<Vec<Rect>> {
+    let (w, h) = (layout.w as usize, layout.h as usize);
+    if prev.len() != cur.len() || cur.len() != layout.bytes() {
         return None;
     }
-    let (cols, rows) = (w / CELL, h / CELL);
-    let row_bytes = CELL * 3;
+    let (cols, rows) = (w.div_ceil(CELL), h.div_ceil(CELL));
     let changed = |r: usize, c: usize| {
-        (r * CELL..(r + 1) * CELL).any(|y| {
+        let row_bytes = (CELL.min(w - c * CELL)) * 3;
+        (r * CELL..((r + 1) * CELL).min(h)).any(|y| {
             let at = (y * w + c * CELL) * 3;
             prev[at..at + row_bytes] != cur[at..at + row_bytes]
         })
@@ -375,9 +392,11 @@ pub fn dirty_rects(prev: &[u8], cur: &[u8]) -> Option<Vec<Rect>> {
     }
     done.append(&mut open);
 
-    let px = |v: usize| (v * CELL) as u16;
-    let mut rects: Vec<Rect> =
-        done.iter().map(|&(c0, c1, r0, r1)| Rect { x: px(c0), y: px(r0), w: px(c1 - c0), h: px(r1 - r0) }).collect();
+    let px = |v: usize, max: usize| (v * CELL).min(max) as u16;
+    let mut rects: Vec<Rect> = done
+        .iter()
+        .map(|&(c0, c1, r0, r1)| Rect { x: px(c0, w), y: px(r0, h), w: px(c1, w) - px(c0, w), h: px(r1, h) - px(r0, h) })
+        .collect();
     if rects.len() > NOISE_RECTS {
         return None;
     }
@@ -408,8 +427,8 @@ const PAD: u16 = 16;
 // changed areas to the tiles iProjection sends (ExpandRectList + AlignRectList): +16 px every side, start floored
 // to 16, size up to 16 with a 48 minimum, inside the frame, cut at the tile limit. jpeg edges then sit on
 // unchanged pixels, so no seam shows next to the change
-pub fn send_tiles(rects: &[Rect], tile: (u16, u16)) -> Vec<Rect> {
-    let (fw, fh) = (STREAM_W as u16, STREAM_H as u16);
+pub fn send_tiles(rects: &[Rect], tile: (u16, u16), layout: Layout) -> Vec<Rect> {
+    let (fw, fh) = (layout.w as u16, layout.h as u16);
     let grow = |at: u16, len: u16, max: u16| {
         let a = at.saturating_sub(PAD) & !15;
         let b = (at + len + PAD).min(max);
@@ -455,6 +474,9 @@ fn split_tile(r: &Rect, (max_w, max_h): (u16, u16)) -> Vec<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{STREAM_H, STREAM_W};
+
+    const L: Layout = Layout { w: STREAM_W, h: STREAM_H, fill: false };
 
     // speed base for perf work: 1080p bgra in, scale + diff + jpeg per frame. run:
     // cargo test -p libremp-core --release frame_cost -- --ignored --nocapture
@@ -464,7 +486,7 @@ mod tests {
         let (sw, sh) = (1920u32, 1080u32);
         let mut src: Vec<u8> = (0..sw * sh * 4).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
         let whole = split_tile(&Rect { x: 0, y: 0, w: STREAM_W as u16, h: STREAM_H as u16 }, MAX_TILE);
-        let mut prev = capture::fit_bgra_to_rgb(&src, sw, sh);
+        let mut prev = capture::fit_bgra_to_rgb(&src, sw, sh, L);
         let n = 48u32;
         let (mut scale, mut diff, mut full, mut part) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
         for f in 0..n as usize {
@@ -474,16 +496,16 @@ mod tests {
                 src[at..at + 800].iter_mut().for_each(|b| *b = b.wrapping_add(97));
             }
             let t = Instant::now();
-            let cur = capture::fit_bgra_to_rgb(&src, sw, sh);
+            let cur = capture::fit_bgra_to_rgb(&src, sw, sh, L);
             scale += t.elapsed();
             let t = Instant::now();
-            let rects = send_tiles(&dirty_rects(&prev, &cur).unwrap_or_default(), MAX_TILE);
+            let rects = send_tiles(&dirty_rects(&prev, &cur, L).unwrap_or_default(), MAX_TILE, L);
             diff += t.elapsed();
             let t = Instant::now();
-            assert!(encode_all(&cur, &whole).iter().all(|j| j.len() > 1000), "jpeg came out empty");
+            assert!(encode_all(&cur, L, &whole).iter().all(|j| j.len() > 1000), "jpeg came out empty");
             full += t.elapsed();
             let t = Instant::now();
-            encode_all(&cur, &rects);
+            encode_all(&cur, L, &rects);
             part += t.elapsed();
             prev = cur;
         }
@@ -510,7 +532,7 @@ mod tests {
     // same frame, nothing to send
     #[test]
     fn no_change_is_empty() {
-        assert_eq!(dirty_rects(&blank(), &blank()), Some(vec![]));
+        assert_eq!(dirty_rects(&blank(), &blank(), L), Some(vec![]));
     }
 
     // small change snaps out to 32px cells
@@ -518,7 +540,7 @@ mod tests {
     fn small_change_snaps_to_cells() {
         let mut cur = blank();
         paint(&mut cur, 40, 70, 10, 3);
-        assert_eq!(dirty_rects(&blank(), &cur), Some(vec![Rect { x: 32, y: 64, w: 32, h: 32 }]));
+        assert_eq!(dirty_rects(&blank(), &cur, L), Some(vec![Rect { x: 32, y: 64, w: 32, h: 32 }]));
     }
 
     // two far spots stay two parts
@@ -527,7 +549,7 @@ mod tests {
         let mut cur = blank();
         paint(&mut cur, 0, 0, 5, 5);
         paint(&mut cur, 1000, 680, 5, 5);
-        let r = dirty_rects(&blank(), &cur).unwrap();
+        let r = dirty_rects(&blank(), &cur, L).unwrap();
         assert_eq!(r.len(), 2);
         assert!(r.contains(&Rect { x: 992, y: 672, w: 32, h: 32 }));
     }
@@ -535,13 +557,13 @@ mod tests {
     // a change grows 16 px each side, aligned to 16, min 48, clamped at the frame edge, split at the tile limit
     #[test]
     fn send_tiles_pad_like_iprojection() {
-        let small = send_tiles(&[Rect { x: 32, y: 64, w: 32, h: 32 }], MAX_TILE);
+        let small = send_tiles(&[Rect { x: 32, y: 64, w: 32, h: 32 }], MAX_TILE, L);
         assert_eq!(small, [Rect { x: 16, y: 48, w: 64, h: 64 }]);
-        let corner = send_tiles(&[Rect { x: 992, y: 736, w: 32, h: 32 }], MAX_TILE);
+        let corner = send_tiles(&[Rect { x: 992, y: 736, w: 32, h: 32 }], MAX_TILE, L);
         assert_eq!(corner, [Rect { x: 976, y: 720, w: 48, h: 48 }]);
-        let tiny = send_tiles(&[Rect { x: 0, y: 0, w: 8, h: 8 }], MAX_TILE);
+        let tiny = send_tiles(&[Rect { x: 0, y: 0, w: 8, h: 8 }], MAX_TILE, L);
         assert_eq!(tiny, [Rect { x: 0, y: 0, w: 48, h: 48 }]);
-        let wide = send_tiles(&[Rect { x: 0, y: 0, w: 640, h: 32 }], MAX_TILE);
+        let wide = send_tiles(&[Rect { x: 0, y: 0, w: 640, h: 32 }], MAX_TILE, L);
         assert_eq!(wide, [Rect { x: 0, y: 0, w: 624, h: 48 }, Rect { x: 624, y: 0, w: 32, h: 48 }]);
     }
 
@@ -550,7 +572,7 @@ mod tests {
     fn column_merges() {
         let mut cur = blank();
         paint(&mut cur, 100, 100, 50, 200);
-        assert_eq!(dirty_rects(&blank(), &cur), Some(vec![Rect { x: 96, y: 96, w: 64, h: 224 }]));
+        assert_eq!(dirty_rects(&blank(), &cur, L), Some(vec![Rect { x: 96, y: 96, w: 64, h: 224 }]));
     }
 
     // big change means whole frame
@@ -558,7 +580,7 @@ mod tests {
     fn big_change_is_full() {
         let mut cur = blank();
         paint(&mut cur, 0, 0, 1024, 600);
-        assert_eq!(dirty_rects(&blank(), &cur), None);
+        assert_eq!(dirty_rects(&blank(), &cur, L), None);
     }
 
     // many spots merge down to few parts that still cover every spot
@@ -568,7 +590,7 @@ mod tests {
         for i in 0..10 {
             paint(&mut cur, i * 64, 300, 4, 4);
         }
-        let r = dirty_rects(&blank(), &cur).unwrap();
+        let r = dirty_rects(&blank(), &cur, L).unwrap();
         assert_eq!(r.len(), MAX_RECTS);
         assert!((0..10).all(|i| r.iter().any(|p| p.x as usize <= i * 64 && i * 64 < (p.x + p.w) as usize && p.y == 288)));
         assert_eq!(r.iter().map(rect_area).sum::<u32>(), 12 * 32 * 32);
@@ -582,7 +604,7 @@ mod tests {
             paint(&mut cur, 10 + i * 64, 10, 4, 4);
             paint(&mut cur, 1000 - i * 64, 740, 4, 4);
         }
-        let r = dirty_rects(&blank(), &cur).unwrap();
+        let r = dirty_rects(&blank(), &cur, L).unwrap();
         assert!(r.iter().map(rect_area).sum::<u32>() < 20 * 32 * 32, "{r:?}");
     }
 
@@ -595,7 +617,7 @@ mod tests {
                 paint(&mut cur, c * 32, r * 32, 2, 2);
             }
         }
-        assert_eq!(dirty_rects(&blank(), &cur), None);
+        assert_eq!(dirty_rects(&blank(), &cur, L), None);
     }
 
     // wide part cut at windows tile limits, all 16-aligned
@@ -610,7 +632,7 @@ mod tests {
     // wrong size input never panics
     #[test]
     fn bad_size_is_full() {
-        assert_eq!(dirty_rects(&[0; 10], &[0; 10]), None);
+        assert_eq!(dirty_rects(&[0; 10], &[0; 10], L), None);
     }
 
     // whole frame cut at default limit = windows' four keyframe tiles, byte for byte layout
@@ -633,5 +655,27 @@ mod tests {
         let parts = split_tile(&Rect { x: 0, y: 0, w: 1024, h: 768 }, tile_limit(Some((500, 300))));
         assert!(parts.iter().all(|p| p.w <= 496 && p.h <= 288));
         assert_eq!(parts.iter().map(|p| p.w as u32 * p.h as u32).sum::<u32>(), 1024 * 768);
+    }
+
+    // EB-536Wi: windows sent this META for a 1600x1200 screen (robinpecha's pcap, issue #7)
+    #[test]
+    fn meta_matches_windows_on_eb536wi() {
+        let caps = protocol::ProjectorCaps { frame: Some((1280, 800)), flags: vec![0x02, 0, 0, 0x04], ..Default::default() };
+        let (fw, fh) = caps.frame_size();
+        let meta = display_meta(&caps, Some((1600, 1200)), Layout { w: fw as u32, h: fh as u32, fill: false }).unwrap();
+        let windows = crate::hex::decode(
+            "cc0000000500032020200001ff00ff00ff00100800000000064004b0006a0000042a032000000000000000000000",
+        )
+        .unwrap();
+        assert_eq!(meta, windows);
+    }
+
+    // frame not a multiple of 32: change in the cut-off last cell row still found, rect stays inside
+    #[test]
+    fn edge_cells_count_on_odd_frames() {
+        let l = Layout { w: 1920, h: 1080, fill: false };
+        let mut cur = vec![0u8; l.bytes()];
+        cur[(1079 * 1920 + 1919) * 3] = 9;
+        assert_eq!(dirty_rects(&vec![0u8; l.bytes()], &cur, l), Some(vec![Rect { x: 1888, y: 1056, w: 32, h: 24 }]));
     }
 }

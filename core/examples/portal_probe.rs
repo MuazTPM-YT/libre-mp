@@ -11,7 +11,7 @@ fn main() {
         };
         eprintln!("backend: {}", g.name());
         for _ in 0..40 {
-            if let Some(rgb) = g.grab() {
+            if let Some(rgb) = g.grab(Default::default()) {
                 let out = std::env::args().nth(1).unwrap_or("frame.png".into());
                 // off center: pointer starts in the middle and would hide the screen color
                 let c = (200 * 1024 + 256) * 3;

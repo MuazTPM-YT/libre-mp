@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use libremp_core::capture::FrameGrabber;
+use libremp_core::capture::{FrameGrabber, Layout};
 use libremp_core::session::{run_with, CastEvent, CastOptions, FailKind};
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -60,9 +60,11 @@ struct Seen {
 
 // how the fake behaves. refuse = 0x0103 (new) or 0x000D (old); keepalive = two-way keep-alive flag;
 // ident = login reply asks for the 3621 identifier; old = no record 10, so the 0x0004 login (PowerLite 4650);
-// pause_then_end = 0x0016 pause, resume, then 0x0008 ends the session; busy = refuse with cause 1, not 3 (keyword)
+// pause_then_end = 0x0016 pause, resume, then 0x0008 ends the session; busy = refuse with cause 1, not 3 (keyword);
+// panel = record 3 says 1280x800 (EB-536Wi)
 #[derive(Default, Clone, Copy)]
 struct Fake {
+    panel: bool,
     refuse: bool,
     busy: bool,
     keepalive: bool,
@@ -73,9 +75,12 @@ struct Fake {
 
 // 0x0015 payload: mac, zero head to 26, root record (type 0, u16 le length, 1 byte), then children:
 // type 8 with 8 flag bytes (byte 0 bit 1 = META wanted, bit 2 = pause/resume, byte 3 bit 2 = long META, byte 3 bit 0
-// = two-way keep-alive); type 10 (MultiPC, u16 length) on the new path only
+// = two-way keep-alive); type 10 (MultiPC, u16 length) on the new path only; type 3 frame size when panel
 fn caps_payload(f: Fake) -> Vec<u8> {
     let mut rec = vec![8u8, 8, if f.old { 0x06 } else { 0x02 }, 0, 0, 0x04 | f.keepalive as u8, 0, 0, 0, 0];
+    if f.panel {
+        rec.extend_from_slice(&[3, 4, 0x00, 0x05, 0x20, 0x03]);
+    }
     if !f.old {
         rec.extend_from_slice(&[10, 5, 0, 0x01, 1, 1, 0x32, 4]);
     }
@@ -245,8 +250,8 @@ fn fake_projector(f: Fake) -> Arc<Mutex<Seen>> {
 struct MovingSquare(usize);
 
 impl FrameGrabber for MovingSquare {
-    fn grab(&mut self) -> Option<Vec<u8>> {
-        let (w, h) = (1024usize, 768usize);
+    fn grab(&mut self, layout: Layout) -> Option<Vec<u8>> {
+        let (w, h) = (layout.w as usize, layout.h as usize);
         let mut rgb = vec![90u8; w * h * 3];
         let x0 = (self.0 * 40) % (w - 20);
         for y in 300..320 {
@@ -342,8 +347,8 @@ fn fake_projector_session() {
     drop(seen);
 
     // iProjection sends 0x000A 15 s after login whatever the flag says; this projector also reports the flag.
-    // its 0x0102 does not ask for the identifier (EB-536Wi, PowerLite 4650)
-    let seen = fake_projector(Fake { keepalive: true, ..Fake::default() });
+    // its 0x0102 does not ask for the identifier (EB-536Wi, PowerLite 4650). 1280x800 panel: frames at that size
+    let seen = fake_projector(Fake { keepalive: true, panel: true, ..Fake::default() });
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
     let caster = thread::spawn(move || {
@@ -359,7 +364,9 @@ fn fake_projector_session() {
     assert_eq!(caster.join().unwrap(), Ok(()));
     assert!(seen.lock().unwrap().goodbye);
     assert_eq!(seen.lock().unwrap().identifiers, 0, "no identifier unless 0x0102 asks");
-    assert!(blocks(&seen.lock().unwrap().video).len() > 1, "video still told apart from audio");
+    let b = blocks(&seen.lock().unwrap().video);
+    assert!(b.len() > 1, "video still told apart from audio");
+    assert_eq!(b[0], (true, 6, 1280 * 800), "first frame whole at the panel size: {b:?}");
     thread::sleep(Duration::from_millis(300));
 
     // refuse: stops at once with rejected kind

@@ -639,6 +639,14 @@ impl ProjectorCaps {
         self.multi_pc.is_none() && !self.flags.is_empty()
     }
 
+    // frame size to send: record 3 when sane (EB-536Wi 1280x800, RESEARCHLAB 1024x768), else 1024x768.
+    // bounded, since it comes off the network and sizes every frame buffer
+    pub fn frame_size(&self) -> (u16, u16) {
+        self.frame
+            .filter(|&(w, h)| (320..=1920).contains(&w) && (200..=1200).contains(&h))
+            .unwrap_or((crate::STREAM_W as u16, crate::STREAM_H as u16))
+    }
+
     // one flag bit; missing byte = no
     fn flag(&self, byte: usize, bit: u8) -> bool {
         self.flags.get(byte).is_some_and(|b| b >> bit & 1 == 1)
@@ -816,8 +824,7 @@ pub fn auth_payload_old(
 ) -> Vec<u8> {
     let mut ext = Vec::new();
     if caps.client_resolution.first().is_some_and(|b| b & 1 == 1) {
-        let frame = (crate::STREAM_W as u16, crate::STREAM_H as u16);
-        let id = CLIENT_RESOLUTIONS.iter().position(|&r| r == frame).unwrap_or(2) as u8;
+        let id = CLIENT_RESOLUTIONS.iter().position(|&r| r == caps.frame_size()).unwrap_or(2) as u8;
         ext.extend_from_slice(&hex::decode("1100000000000000").unwrap());
         ext.extend_from_slice(&hex::decode("0e00000001000000").unwrap());
         ext.push(id);
@@ -1360,12 +1367,8 @@ fn log_caps(c: &ProjectorCaps) {
         c.multi_pc,
         c.multi_pc.filter(|m| m.flags & 2 != 0).map_or("none".into(), |m| m.max_version.min(3).to_string())
     );
-    if c.frame.is_some_and(|f| f != (crate::STREAM_W as u16, crate::STREAM_H as u16)) {
-        logln!(
-            "[!]    Projector reports another frame size; LibreMP still sends {}x{}, the only size tested on hardware.",
-            crate::STREAM_W,
-            crate::STREAM_H
-        );
+    if c.frame.is_some_and(|f| f != c.frame_size()) {
+        logln!("[!]    Projector frame size {:?} is out of range; LibreMP sends {:?}.", c.frame, c.frame_size());
     }
     logln!("[+]    Function flags {}: {:?}", crate::log::hex(&c.flags), c.named_flags());
     if c.flags.is_empty() {
@@ -1624,6 +1627,17 @@ fn enable_tcp_keepalive(stream: &TcpStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // record 3 drives the frame; missing or silly sizes fall back to 1024x768
+    #[test]
+    fn frame_size_from_record_3() {
+        let caps = |frame| ProjectorCaps { frame, ..Default::default() };
+        assert_eq!(caps(Some((1280, 800))).frame_size(), (1280, 800));
+        assert_eq!(caps(Some((1024, 768))).frame_size(), (1024, 768));
+        assert_eq!(caps(None).frame_size(), (1024, 768));
+        assert_eq!(caps(Some((0, 0))).frame_size(), (1024, 768));
+        assert_eq!(caps(Some((65535, 65535))).frame_size(), (1024, 768));
+    }
 
     // projector info reply (0x0003) the way a projector frames it
     fn info_reply(name: &[u8]) -> Vec<u8> {

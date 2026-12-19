@@ -29,6 +29,7 @@ Also copy the three `[+]    Capabilities`, `Audio record (7)` and `Multi-PC reco
 ## 1. RESEARCHLAB (the projector the protocol was built on): no regression
 
 - Test 0 passes with `login 0x0101` and `identifier sent: true`.
+- Pass: `[cast] frame 1024x768, measured RESEARCHLAB fit`. The picture looks the same as before.
 - Pause the picture from the projector (A/V mute or its pause/freeze key, if it sends one). Pass:
   `[*] Projector paused the picture`, then on resume `[*] Projector resumed the picture` and a `full` frame after it.
   If no such line shows, the projector does not tell the PC. That is fine; note it.
@@ -40,12 +41,16 @@ Also copy the three `[+]    Capabilities`, `Audio record (7)` and `Multi-PC reco
 - No `[+]    Sent 0x0108 response` lines.
 - If casting fails: open **Settings → Projector type**, pick **Older**, try again, and send both logs.
 
-## 3. EB-536Wi (PR #8): identifier and picture
+## 3. EB-536Wi (issue #7): identifier and picture
 
 - Test 0 passes with `login 0x0101`.
 - Expected: `identifier sent: false` (the code says the projector decides; we expect EB-536Wi to say no).
   If it says `true` and the picture still shows, that is fine; note it.
-- Show a grid or a photo of a circle. Take a photo of the wall. The frame-size work waits for this photo.
+- Pass: `[cast] frame 1280x800, square-pixel fit`.
+- Show a circle drawn round on the PC. Measure it on the wall. Pass: it is round (Windows gave 23×23 cm), with
+  nothing cut at the edges.
+- Open **Settings → Picture**, pick **Fill**, cast again. Pass: `[cast] frame 1280x800, fill`, and the picture
+  covers the whole wall image (the circle goes a little tall on a 4:3 PC screen).
 
 ## 4. A projector with the Projector Keyword on
 

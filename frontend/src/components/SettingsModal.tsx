@@ -3,6 +3,8 @@ import { Modal } from './Modal';
 export type Appearance = 'system' | 'light' | 'dark';
 // login dialect: auto = projector capabilities decide; new = 0x0101 login; old = EasyMP-era 0x0004 login
 export type ProjectorType = 'auto' | 'new' | 'old';
+// fit = keep screen shape, bars where it differs; fill = stretch over the whole picture
+export type Picture = 'fit' | 'fill';
 
 export interface AppSettings {
   // follow os, or force light / dark
@@ -12,6 +14,7 @@ export interface AppSettings {
   // small notices for things that happen out of view
   showNotifications: boolean;
   projectorType: ProjectorType;
+  picture: Picture;
 }
 
 export const defaultSettings: AppSettings = {
@@ -19,6 +22,7 @@ export const defaultSettings: AppSettings = {
   autoReconnect: false,
   showNotifications: true,
   projectorType: 'auto',
+  picture: 'fit',
 };
 
 interface Props {
@@ -37,6 +41,11 @@ const PROJECTOR_TYPES: [ProjectorType, string][] = [
   ['auto', 'Automatic'],
   ['new', 'Newer'],
   ['old', 'Older'],
+];
+
+const PICTURES: [Picture, string][] = [
+  ['fit', 'Fit'],
+  ['fill', 'Fill'],
 ];
 
 const APPEARANCES: [Appearance, string][] = [
@@ -84,7 +93,7 @@ function Segmented<T extends string>({
   );
 }
 
-// settings sheet: appearance, projector type, two switches
+// settings sheet: appearance, picture, projector type, two switches
 export function SettingsModal({ isOpen, onClose, settings, onApply }: Props) {
   return (
     <Modal
@@ -107,6 +116,18 @@ export function SettingsModal({ isOpen, onClose, settings, onApply }: Props) {
           options={APPEARANCES}
           value={settings.appearance}
           onChange={(appearance) => onApply({ ...settings, appearance })}
+        />
+      </div>
+      <div className="lm-setting">
+        <div>
+          <strong id="lm-picture">Picture</strong>
+          <span>Fill stretches to the whole screen.</span>
+        </div>
+        <Segmented
+          labelledBy="lm-picture"
+          options={PICTURES}
+          value={settings.picture}
+          onChange={(picture) => onApply({ ...settings, picture })}
         />
       </div>
       <div className="lm-setting">

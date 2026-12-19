@@ -312,6 +312,7 @@ function App() {
         ip: t.ip || null,
         keyword: t.keyword ?? null,
         dialect: settings.projectorType,
+        fill: settings.picture === 'fill',
       });
       return true;
     } catch (e) {
@@ -327,7 +328,7 @@ function App() {
       invoke('stop_cast').catch(() => {});
       return false;
     }
-  }, [settings.projectorType]);
+  }, [settings.projectorType, settings.picture]);
 
   // user stop or cancel: forget cast id first so its end event is ignored
   const stop = useCallback(async () => {
