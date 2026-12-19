@@ -369,24 +369,36 @@ pub const VISIBLE: (u32, u32, u32, u32) = (56, 42, 912, 684);
 // ponytail: both measured on RESEARCHLAB only; make them a per-projector setting if another projector differs
 const PIXEL_ASPECT: (u64, u64) = (4, 3);
 
-// stream frame size the projector asked for (record 3); 1024x768 = RESEARCHLAB's measured fit
+// stream frame size the projector asked for (record 3), and fill = stretch over the whole picture
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     pub w: u32,
     pub h: u32,
+    pub fill: bool,
 }
 
 impl Default for Layout {
     fn default() -> Self {
-        Layout { w: STREAM_W, h: STREAM_H }
+        Layout { w: STREAM_W, h: STREAM_H, fill: false }
     }
 }
 
 impl Layout {
     // box the sw x sh screen fills: measured RESEARCHLAB fit at 1024x768, iProjection's square fit at any other size.
+    // fill = whole frame (visible part at 1024x768), shape ignored.
     // ponytail: frame size picks the fit; make it a per-projector setting if a 1024x768 projector shows square pixels
     pub fn fit(self, sw: u32, sh: u32) -> (u32, u32, u32, u32) {
-        if self == Self::default() { fit_rect(sw, sh) } else { square_fit(sw, sh, self.w, self.h) }
+        match (self.fill, self.measured()) {
+            (true, true) => VISIBLE,
+            (true, false) => (0, 0, self.w, self.h),
+            (false, true) => fit_rect(sw, sh),
+            (false, false) => square_fit(sw, sh, self.w, self.h),
+        }
+    }
+
+    // 1024x768 frame: RESEARCHLAB's measured overscan + pixel shape apply
+    pub fn measured(self) -> bool {
+        (self.w, self.h) == (STREAM_W, STREAM_H)
     }
 
     // rgb byte count of one frame
@@ -627,11 +639,18 @@ mod tests {
     #[test]
     fn layout_picks_fit_by_frame() {
         assert_eq!(Layout::default().fit(1920, 1200), fit_rect(1920, 1200));
-        let eb = Layout { w: 1280, h: 800 };
+        let eb = Layout { w: 1280, h: 800, fill: false };
         assert_eq!(eb.fit(1600, 1200), (106, 0, 1066, 800));
         let out = fit_bgra_to_rgb(&vec![255u8; 1600 * 1200 * 4], 1600, 1200, eb);
         assert_eq!(out.len(), 1280 * 800 * 3);
         let at = |x: usize, y: usize| out[(y * 1280 + x) * 3];
         assert_eq!((at(105, 400), at(106, 400), at(1171, 400), at(1172, 400)), (0, 255, 255, 0), "bars only outside the box");
+    }
+
+    // fill: whole frame, or the visible part on the measured 1024x768 frame, whatever the screen shape
+    #[test]
+    fn fill_covers_frame() {
+        assert_eq!(Layout { w: 1280, h: 800, fill: true }.fit(1600, 1200), (0, 0, 1280, 800));
+        assert_eq!(Layout { fill: true, ..Layout::default() }.fit(1024, 768), VISIBLE);
     }
 }

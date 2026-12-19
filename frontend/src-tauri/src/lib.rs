@@ -408,6 +408,7 @@ async fn start_cast(
     ip: Option<String>,
     keyword: Option<String>,
     dialect: Option<String>,
+    fill: Option<bool>,
 ) -> Result<(), String> {
     let keyword = keyword.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     let dialect = match dialect.as_deref() {
@@ -421,7 +422,7 @@ async fn start_cast(
         ("keyword", keyword.as_deref().unwrap_or_default()),
     ])?;
     logln!(
-        "[ui] start cast id {cast_id}: ssid {ssid:?}, password {} chars (redacted), ip {ip:?}, keyword {}, projector type {dialect:?}",
+        "[ui] start cast id {cast_id}: ssid {ssid:?}, password {} chars (redacted), ip {ip:?}, keyword {}, projector type {dialect:?}, fill {fill:?}",
         password.len(),
         if keyword.as_deref().is_some_and(|k| !k.trim().is_empty()) { "given (redacted)" } else { "none" }
     );
@@ -446,6 +447,7 @@ async fn start_cast(
         full_frames_only: false,
         catch_callback: true,
         dialect,
+        fill: fill.unwrap_or(false),
     };
     let running = Arc::new(AtomicBool::new(true));
     let flag = running.clone();

@@ -36,6 +36,8 @@ pub struct CastOptions {
     // listen on tcp/udp 3620 while casting and log projector call-backs (diagnostic only)
     pub catch_callback: bool,
     pub dialect: protocol::Dialect,
+    // stretch the screen over the whole picture, no bars (shape not kept)
+    pub fill: bool,
 }
 
 // cast progress, told to ui
@@ -144,7 +146,7 @@ pub fn run_with(
             };
         failures = 0;
         on_event(CastEvent::Casting { projector: client.name.clone() });
-        let reason = stream(&mut client, grabber, running, full_only);
+        let reason = stream(&mut client, grabber, running, full_only, opts.fill);
         if !running.load(Ordering::Relaxed) {
             logln!("\n[*] Stop requested, disconnecting...");
             client.disconnect();
@@ -193,12 +195,23 @@ fn encode_all(screen: &[u8], layout: Layout, rects: &[Rect]) -> Vec<Vec<u8>> {
 }
 
 // keep session alive, grab, send whole or changed parts, hold fps
-fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, running: &AtomicBool, full_only: bool) -> String {
+fn stream(
+    client: &mut protocol::EpsonClient,
+    grabber: &mut dyn FrameGrabber,
+    running: &AtomicBool,
+    full_only: bool,
+    fill: bool,
+) -> String {
     let my_ip = client.my_ip;
     let tile = tile_limit(client.caps.max_tile);
     let (fw, fh) = client.caps.frame_size();
-    let layout = Layout { w: fw as u32, h: fh as u32 };
-    logln!("[cast] frame {fw}x{fh}, {} fit", if layout == Layout::default() { "measured RESEARCHLAB" } else { "square-pixel" });
+    let layout = Layout { w: fw as u32, h: fh as u32, fill };
+    let fit = match (fill, layout.measured()) {
+        (true, _) => "fill",
+        (false, true) => "measured RESEARCHLAB fit",
+        (false, false) => "square-pixel fit",
+    };
+    logln!("[cast] frame {fw}x{fh}, {fit}");
     let whole = split_tile(&Rect { x: 0, y: 0, w: fw, h: fh }, tile);
     let frame_budget = Duration::from_micros(1_000_000 / TARGET_FPS);
     let mut last_audio = Instant::now();
@@ -463,7 +476,7 @@ mod tests {
     use super::*;
     use crate::{STREAM_H, STREAM_W};
 
-    const L: Layout = Layout { w: STREAM_W, h: STREAM_H };
+    const L: Layout = Layout { w: STREAM_W, h: STREAM_H, fill: false };
 
     // speed base for perf work: 1080p bgra in, scale + diff + jpeg per frame. run:
     // cargo test -p libremp-core --release frame_cost -- --ignored --nocapture
@@ -649,7 +662,7 @@ mod tests {
     fn meta_matches_windows_on_eb536wi() {
         let caps = protocol::ProjectorCaps { frame: Some((1280, 800)), flags: vec![0x02, 0, 0, 0x04], ..Default::default() };
         let (fw, fh) = caps.frame_size();
-        let meta = display_meta(&caps, Some((1600, 1200)), Layout { w: fw as u32, h: fh as u32 }).unwrap();
+        let meta = display_meta(&caps, Some((1600, 1200)), Layout { w: fw as u32, h: fh as u32, fill: false }).unwrap();
         let windows = crate::hex::decode(
             "cc0000000500032020200001ff00ff00ff00100800000000064004b0006a0000042a032000000000000000000000",
         )
@@ -660,7 +673,7 @@ mod tests {
     // frame not a multiple of 32: change in the cut-off last cell row still found, rect stays inside
     #[test]
     fn edge_cells_count_on_odd_frames() {
-        let l = Layout { w: 1920, h: 1080 };
+        let l = Layout { w: 1920, h: 1080, fill: false };
         let mut cur = vec![0u8; l.bytes()];
         cur[(1079 * 1920 + 1919) * 3] = 9;
         assert_eq!(dirty_rects(&vec![0u8; l.bytes()], &cur, l), Some(vec![Rect { x: 1888, y: 1056, w: 32, h: 24 }]));

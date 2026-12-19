@@ -33,6 +33,7 @@ fn main() {
         full_frames_only: has_flag("--full-frames"),
         catch_callback: true,
         dialect: Default::default(),
+        fill: has_flag("--fill"),
     };
 
     // ctrl+c / sigterm drop flag, so we say goodbye to projector
