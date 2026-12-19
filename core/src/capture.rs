@@ -84,7 +84,7 @@ impl XcapGrabber {
     }
 
     // grab main monitor as rgb at stream size; none = retry
-    pub fn capture_rgb(&mut self) -> Option<Vec<u8>> {
+    pub fn capture_rgb(&mut self, layout: Layout) -> Option<Vec<u8>> {
         if !self.ensure_monitor() {
             return None;
         }
@@ -98,7 +98,7 @@ impl XcapGrabber {
             }
         };
         self.size = Some((rgba.width(), rgba.height()));
-        Some(fit_4ch_to_rgb(&rgba, rgba.width(), rgba.height(), [0, 1, 2]))
+        Some(fit_4ch_to_rgb(&rgba, rgba.width(), rgba.height(), [0, 1, 2], layout))
     }
 
     // build only if a monitor exists
@@ -146,8 +146,8 @@ pub fn decode_jpeg_rgb(jpeg: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 
 // gives rgb frames at stream size
 pub trait FrameGrabber {
-    // one frame; none = try again
-    fn grab(&mut self) -> Option<Vec<u8>>;
+    // one frame, layout.w x layout.h; none = try again
+    fn grab(&mut self, layout: Layout) -> Option<Vec<u8>>;
     // backend name for logs
     fn name(&self) -> &'static str;
     // pc screen size behind the last frame, for the META block
@@ -157,8 +157,8 @@ pub trait FrameGrabber {
 }
 
 impl FrameGrabber for XcapGrabber {
-    fn grab(&mut self) -> Option<Vec<u8>> {
-        self.capture_rgb()
+    fn grab(&mut self, layout: Layout) -> Option<Vec<u8>> {
+        self.capture_rgb(layout)
     }
     fn name(&self) -> &'static str {
         "xcap (portal / PipeWire)"
@@ -172,39 +172,45 @@ impl FrameGrabber for XcapGrabber {
 #[cfg(target_os = "linux")]
 pub struct PipeWireGrabber {
     stream: crate::screencast::PortalStream,
-    last: Option<Vec<u8>>,
-    size: Option<(u32, u32)>,
+    // newest screen as sent, and its fitted frame
+    raw: Option<crate::screencast::PortalFrame>,
+    last: Option<(Layout, Vec<u8>)>,
 }
 
 #[cfg(target_os = "linux")]
 impl PipeWireGrabber {
     // start share session (desktop may show share dialog)
     pub fn try_new() -> Result<Self, crate::screencast::PortalError> {
-        crate::screencast::PortalStream::start().map(|stream| PipeWireGrabber { stream, last: None, size: None })
+        crate::screencast::PortalStream::start().map(|stream| PipeWireGrabber { stream, raw: None, last: None })
     }
 }
 
 #[cfg(target_os = "linux")]
 impl FrameGrabber for PipeWireGrabber {
-    fn grab(&mut self) -> Option<Vec<u8>> {
+    fn grab(&mut self, layout: Layout) -> Option<Vec<u8>> {
         // pipewire only sends on change, so repeat newest
         let mut f = self.stream.take_latest();
-        if f.is_none() && self.last.is_none() {
+        if f.is_none() && self.raw.is_none() {
             // first frame: give compositor a moment
             std::thread::sleep(std::time::Duration::from_millis(50));
             f = self.stream.take_latest();
         }
-        if let Some(f) = f {
-            self.last = Some(fit_4ch_to_rgb(&f.rgba, f.width, f.height, [0, 1, 2]));
-            self.size = Some((f.width, f.height));
+        let new = f.is_some();
+        if new {
+            self.raw = f;
         }
-        self.last.clone()
+        // refit on new screen or new layout (next projector may want another size)
+        let raw = self.raw.as_ref()?;
+        if new || self.last.as_ref().is_none_or(|l| l.0 != layout) {
+            self.last = Some((layout, fit_4ch_to_rgb(&raw.rgba, raw.width, raw.height, [0, 1, 2], layout)));
+        }
+        self.last.as_ref().map(|l| l.1.clone())
     }
     fn name(&self) -> &'static str {
         "portal screencast + PipeWire (cursor shown)"
     }
     fn screen_size(&self) -> Option<(u32, u32)> {
-        self.size
+        self.raw.as_ref().map(|f| (f.width, f.height))
     }
 }
 
@@ -235,16 +241,16 @@ impl ScrapGrabber {
 }
 
 impl FrameGrabber for ScrapGrabber {
-    fn grab(&mut self) -> Option<Vec<u8>> {
+    fn grab(&mut self, layout: Layout) -> Option<Vec<u8>> {
         // scrap says wouldblock till compositor has frame
         for _ in 0..100 {
             match self.capturer.frame() {
                 Ok(frame) => {
                     #[allow(unused_mut)]
-                    let mut rgb = fit_bgra_to_rgb(&frame, self.w, self.h);
+                    let mut rgb = fit_bgra_to_rgb(&frame, self.w, self.h, layout);
                     #[cfg(target_os = "linux")]
                     if let Some(c) = &self.cursor {
-                        c.draw_into_rgb(&mut rgb, self.w, self.h);
+                        c.draw_into_rgb(&mut rgb, self.w, self.h, layout);
                     }
                     return Some(rgb);
                 }
@@ -279,8 +285,8 @@ impl GdiGrabber {
 
 #[cfg(windows)]
 impl FrameGrabber for GdiGrabber {
-    fn grab(&mut self) -> Option<Vec<u8>> {
-        let (rgb, size) = capture_windows()?;
+    fn grab(&mut self, layout: Layout) -> Option<Vec<u8>> {
+        let (rgb, size) = capture_windows(layout)?;
         self.size = Some(size);
         Some(rgb)
     }
@@ -363,6 +369,40 @@ pub const VISIBLE: (u32, u32, u32, u32) = (56, 42, 912, 684);
 // ponytail: both measured on RESEARCHLAB only; make them a per-projector setting if another projector differs
 const PIXEL_ASPECT: (u64, u64) = (4, 3);
 
+// stream frame size the projector asked for (record 3); 1024x768 = RESEARCHLAB's measured fit
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Layout { w: STREAM_W, h: STREAM_H }
+    }
+}
+
+impl Layout {
+    // box the sw x sh screen fills: measured RESEARCHLAB fit at 1024x768, iProjection's square fit at any other size.
+    // ponytail: frame size picks the fit; make it a per-projector setting if a 1024x768 projector shows square pixels
+    pub fn fit(self, sw: u32, sh: u32) -> (u32, u32, u32, u32) {
+        if self == Self::default() { fit_rect(sw, sh) } else { square_fit(sw, sh, self.w, self.h) }
+    }
+
+    // rgb byte count of one frame
+    pub fn bytes(self) -> usize {
+        self.w as usize * self.h as usize * 3
+    }
+}
+
+// iProjection fit (SetPicturePartition + CalcMargin): pad screen to frame aspect, scale, centre. square pixels
+pub fn square_fit(sw: u32, sh: u32, fw: u32, fh: u32) -> (u32, u32, u32, u32) {
+    let (sw, sh, fw, fh) = (sw.max(1) as u64, sh.max(1) as u64, fw.max(1) as u64, fh.max(1) as u64);
+    let (pw, ph) = if sw * fh >= sh * fw { (sw, sw * fh / fw) } else { (sh * fw / fh, sh) };
+    let at = |pad: u64, s: u64, p: u64, f: u64| ((pad - s) / 2 * f / p) as u32;
+    (at(pw, sw, pw, fw), at(ph, sh, ph, fh), (sw * fw / pw).max(1) as u32, (sh * fh / ph).max(1) as u32)
+}
+
 // where sw x sh screen sits in stream frame so it looks right on the wall: inside visible part, centered, even edges.
 // 16:9 screen fills all of it (stretched in frame, undone by projector)
 pub fn fit_rect(sw: u32, sh: u32) -> (u32, u32, u32, u32) {
@@ -376,15 +416,15 @@ pub fn fit_rect(sw: u32, sh: u32) -> (u32, u32, u32, u32) {
 }
 
 // bgra screen into stream frame
-pub fn fit_bgra_to_rgb(src: &[u8], sw: u32, sh: u32) -> Vec<u8> {
-    fit_4ch_to_rgb(src, sw, sh, [2, 1, 0])
+pub fn fit_bgra_to_rgb(src: &[u8], sw: u32, sh: u32, layout: Layout) -> Vec<u8> {
+    fit_4ch_to_rgb(src, sw, sh, [2, 1, 0], layout)
 }
 
-// 4-channel screen into black stream frame at fit_rect. area average, so thin text survives shrink; `rgb` = r, g, b byte offsets
-fn fit_4ch_to_rgb(src: &[u8], sw: u32, sh: u32, rgb: [usize; 3]) -> Vec<u8> {
-    let fw = STREAM_W as usize;
-    let mut dst = vec![0u8; fw * STREAM_H as usize * 3];
-    let (ox, oy, w, h) = fit_rect(sw, sh);
+// 4-channel screen into black stream frame at layout.fit. area average, so thin text survives shrink; `rgb` = r, g, b byte offsets
+fn fit_4ch_to_rgb(src: &[u8], sw: u32, sh: u32, rgb: [usize; 3], layout: Layout) -> Vec<u8> {
+    let fw = layout.w as usize;
+    let mut dst = vec![0u8; layout.bytes()];
+    let (ox, oy, w, h) = layout.fit(sw, sh);
     let (sw, sh, ox, oy, w, h) = (sw as usize, sh as usize, ox as usize, oy as usize, w as usize, h as usize);
     if sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
         return dst;
@@ -414,9 +454,8 @@ fn fit_4ch_to_rgb(src: &[u8], sw: u32, sh: u32, rgb: [usize; 3]) -> Vec<u8> {
 }
 
 // copy one tile out of screen rgb
-fn extract_tile(screen: &[u8], x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
-    let sw = STREAM_W;
-    let sh = STREAM_H;
+fn extract_tile(screen: &[u8], layout: Layout, x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
+    let (sw, sh) = (layout.w, layout.h);
     let cx = (x as u32).min(sw.saturating_sub(1));
     let cy = (y as u32).min(sh.saturating_sub(1));
     let cw = (w as u32).min(sw - cx);
@@ -433,10 +472,10 @@ fn extract_tile(screen: &[u8], x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
 }
 
 // one tile to jpeg at fixed quality (4:2:0, projector wants it). big frame just sends slower, tcp paces it
-pub fn encode_tile(screen: &[u8], x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
-    let cw = (w as u32).min(STREAM_W - (x as u32).min(STREAM_W.saturating_sub(1)));
-    let ch = (h as u32).min(STREAM_H - (y as u32).min(STREAM_H.saturating_sub(1)));
-    let rgb_buf = extract_tile(screen, x, y, w, h);
+pub fn encode_tile(screen: &[u8], layout: Layout, x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
+    let cw = (w as u32).min(layout.w - (x as u32).min(layout.w.saturating_sub(1)));
+    let ch = (h as u32).min(layout.h - (y as u32).min(layout.h.saturating_sub(1)));
+    let rgb_buf = extract_tile(screen, layout, x, y, w, h);
     encode_jpeg(&rgb_buf, cw, ch, JPEG_QUALITY).unwrap_or_default()
 }
 
@@ -444,7 +483,7 @@ pub fn encode_tile(screen: &[u8], x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
 
 #[cfg(windows)]
 // windows screen via gdi, cursor drawn in; frame + screen size
-pub fn capture_windows() -> Option<(Vec<u8>, (u32, u32))> {
+pub fn capture_windows(layout: Layout) -> Option<(Vec<u8>, (u32, u32))> {
     use std::ptr::null_mut;
     use winapi::um::wingdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDeviceCaps,
@@ -536,12 +575,12 @@ pub fn capture_windows() -> Option<(Vec<u8>, (u32, u32))> {
             return None;
         }
 
-        Some((fit_bgra_to_rgb(&bgra_buf, width as u32, height as u32), (width as u32, height as u32)))
+        Some((fit_bgra_to_rgb(&bgra_buf, width as u32, height as u32, layout), (width as u32, height as u32)))
     }
 }
 #[cfg(not(windows))]
 // non-windows stub
-pub fn capture_windows() -> Option<(Vec<u8>, (u32, u32))> {
+pub fn capture_windows(_layout: Layout) -> Option<(Vec<u8>, (u32, u32))> {
     None
 }
 
@@ -569,10 +608,30 @@ mod tests {
                 px[..3].copy_from_slice(&[255, 255, 255]);
             }
         }
-        let out = fit_bgra_to_rgb(&src, sw, sh);
+        let out = fit_bgra_to_rgb(&src, sw, sh, Layout::default());
         let at = |x: usize, y: usize| out[(y * STREAM_W as usize + x) * 3];
         assert_eq!(at(500, 0), 0, "top bar black");
         assert_eq!(at(500, 767), 0, "bottom bar black");
         assert!((at(500, 400) as i32 - 128).abs() <= 1, "stripes average to gray, got {}", at(500, 400));
+    }
+
+    // boxes iProjection put in META: EB-536Wi pcap (1600x1200 in 1280x800), RESEARCHLAB pcap (1600x900 in 1024x768)
+    #[test]
+    fn square_fit_matches_windows() {
+        assert_eq!(square_fit(1600, 1200, 1280, 800), (106, 0, 1066, 800));
+        assert_eq!(square_fit(1600, 900, 1024, 768), (0, 96, 1024, 576));
+        assert_eq!(square_fit(1280, 800, 1280, 800), (0, 0, 1280, 800));
+    }
+
+    // 1024x768 keeps the measured RESEARCHLAB fit; other frames get the square fit and their own size
+    #[test]
+    fn layout_picks_fit_by_frame() {
+        assert_eq!(Layout::default().fit(1920, 1200), fit_rect(1920, 1200));
+        let eb = Layout { w: 1280, h: 800 };
+        assert_eq!(eb.fit(1600, 1200), (106, 0, 1066, 800));
+        let out = fit_bgra_to_rgb(&vec![255u8; 1600 * 1200 * 4], 1600, 1200, eb);
+        assert_eq!(out.len(), 1280 * 800 * 3);
+        let at = |x: usize, y: usize| out[(y * 1280 + x) * 3];
+        assert_eq!((at(105, 400), at(106, 400), at(1171, 400), at(1172, 400)), (0, 255, 255, 0), "bars only outside the box");
     }
 }

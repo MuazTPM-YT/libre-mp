@@ -21,14 +21,14 @@ impl CursorSource {
     }
 
     // blend pointer into downscaled rgb frame; no cursor = no-op
-    pub fn draw_into_rgb(&self, dst: &mut [u8], sw: u32, sh: u32) {
+    pub fn draw_into_rgb(&self, dst: &mut [u8], sw: u32, sh: u32, layout: crate::capture::Layout) {
         let Some(c) = self.cursor() else { return };
         if sw == 0 || sh == 0 || c.w == 0 || c.h == 0 {
             return;
         }
         // screen sits in this box of the stream frame
-        let (ox, oy, dw, dh) = crate::capture::fit_rect(sw, sh);
-        let fw = crate::STREAM_W as usize;
+        let (ox, oy, dw, dh) = layout.fit(sw, sh);
+        let fw = layout.w as usize;
         // Top-left of the cursor bitmap, in screen pixels.
         let left = c.x - c.xhot as i32;
         let top = c.y - c.yhot as i32;
