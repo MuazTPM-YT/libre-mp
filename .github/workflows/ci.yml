@@ -97,7 +97,10 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           ${{ matrix.x11 }}
-          Xvfb :99 -screen 0 1366x768x24 &  # small laptop screen: window must shrink, capture must still work
+          # Xvfb 26 tells RandR 1280x1024 whatever -screen says, so capture asks past the screen and gets black.
+          # -crtcs sets the real size; older Xvfb does not know the flag
+          crtcs=; Xvfb -help 2>&1 | grep -q -- '-crtcs' && crtcs="-crtcs 1@1366x768"
+          Xvfb :99 -screen 0 1366x768x24 $crtcs &  # small laptop screen: window must shrink, capture must still work
           sleep 3
           export DISPLAY=:99 XDG_SESSION_TYPE=x11
           # red window over the middle (xsetroot does not paint root on xvfb, so a window it is)
