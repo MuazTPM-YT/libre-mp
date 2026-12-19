@@ -38,7 +38,7 @@ Programs that matter (from the x64 MSI, names from each file's version resource)
    `core/src/protocol.rs::eemp_header`.
 2. **Capability `0x0015` is the source of LibreMP's magic numbers** — Observed in the RESEARCHLAB
    capture, decoded with the type/length layout seen in the code:
-   - Type 3 = `00 04 00 03` → 1024×768 (u16 LE). This is LibreMP's `STREAM_W`/`STREAM_H`.
+   - Type 3 = `00 04 00 03` → 1024×768 (u16 LE). LibreMP sends this frame size (`ProjectorCaps::frame_size`).
    - Type 5 = list of picture encodings, 22 bytes each: encoding, sub-encoding, align, rect unit,
      rect min, **rect max**, throughput. Encoding `07/0b`: unit 8×8, min 16×16,
      **max 624×416**. This is LibreMP's `MAX_TILE_W`/`MAX_TILE_H`. Encodings `07/09`, `07/0d`
@@ -313,8 +313,12 @@ O = Observed in code, I = Inferred, U = Unknown.
 **Hardware facts that the code does not explain**
 - RESEARCHLAB shows the 1024×768 frame stretched to 16:9 and cuts ~5.5 % off each edge (grid and circle photos).
   iProjection has no code for this, so its own picture would look the same there. LibreMP keeps its measured
-  `VISIBLE` / `PIXEL_ASPECT` fit and its 1024×768 frame (decision 2026-12-12). The frame size from records 3/4/11 and
-  the square-pixel fit wait for a tester with a 1280×800 projector (EB-536Wi).
+  `VISIBLE` / `PIXEL_ASPECT` fit and its 1024×768 frame (decision 2026-12-12).
+- EB-536Wi (robinpecha, issue #7): record 3 = 1280×800, Windows sends 1280×800 frames with the square-fit box, and
+  the projector shows the frame 1:1 (a round circle measured 23×23 cm). LibreMP now takes the frame from record 3
+  and uses the square fit for every frame size except 1024×768 (2026-12-19).
+  I: record 3 alone picks the size. iProjection also checks the platform (record 1) and record 4; no tested projector
+  needs that yet.
 
 ## 4. Still unknown
 

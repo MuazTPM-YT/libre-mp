@@ -54,6 +54,9 @@ Some projectors show a 4-digit **Projector Keyword** on screen. When the project
 
 The keyword goes as 4 ASCII digits into the 16-byte field right after the MAC in the `0x0101` login packet. This matches Rhino Security Labs' working EasyMP PIN tool, which puts the PIN in the same place. Our own packet capture came from a projector with the keyword switched off, so this path has not yet run against real keyword-protected hardware. If it fails on your projector, capture Epson iProjection connecting to it and compare the `0x0101` packet with `core/tests/handshake_snapshot.rs`. Switching the keyword off in the projector's network menu always works.
 
+### Picture
+LibreMP sends the picture size the projector asks for and keeps your screen's shape, with black bars where the shapes differ. To fill the whole projected picture instead, open **Settings → Picture** and pick **Fill** (CLI: `--fill`). Fill stretches the picture.
+
 ### Projector type
 Epson projectors use one of two login dialects: the newer one (iProjection, `0x0101`) or the older one (EasyMP Network Projection, `0x0004`). LibreMP picks it from what the projector reports. If casting fails on an older projector, open **Settings → Projector type** and pick **Older** (or **Newer** for the other way round). Keep **Automatic** otherwise. The CLI always picks automatically.
 

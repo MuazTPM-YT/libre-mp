@@ -73,8 +73,12 @@ Checked against `windows_perfect_stream.bin`: the reassembled video channel of t
   record 8 byte 0 bit 1 is set, only at the start and when the PC screen size changes. The 46-byte `0xCC` form goes when
   record 8 byte 3 bit 2 is set, else the 24-byte `0xC8` form (`protocol::meta_block`).
   - Fields (big-endian `u16`): bytes 4–7 are the frame size (1024×768), bytes 24–27 are the PC screen (1600×900), and bytes 28–35 are the picture box (0, 96, 1024, 576).
-  - LibreMP fills in the real PC screen size and its own picture box (`capture::fit_rect`). On RESEARCHLAB, changing the PC size or the box had no visible effect (grid and circle tests).
-- **Picture size limit.** The projector reports 1024×768 as its frame size (`0x0015`, tag 3), and Windows sends 1024×768. A 1280×800 frame (auth bytes and META changed to match) connected, but the projector showed nothing. So 1024×768 is the limit.
+  - LibreMP fills in the real frame size, PC screen size and its own picture box (`capture::Layout::fit`). On RESEARCHLAB, changing the PC size or the box had no visible effect (grid and circle tests).
+- **Frame size.** LibreMP sends the frame size the projector reports in record 3 (`ProjectorCaps::frame_size`), bounded to 320–1920 × 200–1200, else 1024×768.
+  - RESEARCHLAB and PowerLite 4650 report 1024×768. A 1280×800 frame sent to RESEARCHLAB connected, but the projector showed nothing.
+  - EB-536Wi reports 1280×800, Windows sends 1280×800, and the projector shows it 1:1 (robinpecha's capture and tests, issue #7).
+  - At 1024×768 the measured RESEARCHLAB fit below stays. Any other size gets iProjection's square-pixel fit (`capture::square_fit`): the screen is padded to the frame shape, scaled and centred. A 1600×1200 screen in 1280×800 gives the box Windows sent, (106, 0, 1066, 800).
+  - **Settings → Picture → Fill** (CLI `--fill`) stretches the screen over the whole frame instead (the visible part on 1024×768).
 - **How RESEARCHLAB shows a frame** (grid photo and circle test, 2026-10-01):
   - It shows the whole 1024×768 frame, not just the META box. It cuts about 5.5% off every edge (overscan), so only about (56, 42, 912, 684) is visible.
   - It stretches the 4:3 frame to a 16:9 shape, so one frame pixel looks 4/3 wide. Of four pre-squeezed circles, the 1.33 one looked round.
